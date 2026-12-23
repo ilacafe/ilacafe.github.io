@@ -13,6 +13,7 @@ const suites = [
   'reversal.test.js',
   'unpaid-alerts.test.js',
   'menu-maps.test.js',
+  'kitchen-routing.test.js',
   'qr.test.js',
   'eta-summary.test.js',
   'eta-agreement.test.js',

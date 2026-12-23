@@ -884,6 +884,11 @@ costs money:
   SDK about the parts it leans on: two tills reaching for one hold, letting go of it, the
   order being gone from a till's list by the time it is handed the hold, and tickets cut
   off in the air being sent again.
+- **which board a line goes to** — by its whole name, the way its price is looked up, and
+  only then with the options taken off the end. It used to be cut at the first bracket,
+  so a pizza called "Margherita (Veg)" would have gone to the barista's board, priced
+  correctly and with nothing said. No item was named that way. One rename in Admin was
+  all it needed.
 - **closing a day this till cannot see** — End Day archives the ledger the till is
   showing and then deletes `pos/ledgerEntries`. The delete needs any staff role; reading
   the ledger needs the counter's or the owner's. So a sign-in that saw "the cash-up is

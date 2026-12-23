@@ -4531,6 +4531,41 @@
             }
         };
 
+        // WHICH BOARD A LINE GOES TO
+        //
+        // A line is the menu item plus whatever was chosen for it, in brackets, so this used
+        // to cut the name at the first bracket and look up what was left. But an item can
+        // have brackets of its own. "Margherita (Veg)" would be looked up as "Margherita", not
+        // be there, and go where everything unknown goes: the barista. Nothing would say so,
+        // because the PRICE is looked up by the whole name (menuPriceFor) and is right. No
+        // item on the menu was named that way when this was found, so no order is known to
+        // have gone astray by it. One rename in Admin was all it needed.
+        //
+        // So the whole name is asked first, then what the till knows it was built from, and
+        // only then are the options taken off the end, one group at a time, until something
+        // on the menu answers. The ordering page has always read it that way (custRouteFor).
+        //
+        // A line nothing answers for was renamed or deleted after it was ordered. A pizza
+        // still goes to the oven, by the same list the wait estimate uses; anything else goes
+        // where it always did. What Admin says about an item that IS on the menu stands.
+        function stationFor(name, line) {
+            const map = window.itemRoutingMap || {};
+            const full = String(name == null ? '' : name).trim();
+            const names = [full];
+            if (line && line.base) names.push(String(line.base));
+            for (let k = full; ; ) {
+                const shorter = k.replace(/\s*\([^()]*\)\s*$/, '');
+                if (!shorter || shorter === k) break;
+                names.push(k = shorter);
+            }
+            names.push(full.split(' (')[0]);            // an option with brackets of its own
+            const hit = names.find(n => Object.prototype.hasOwnProperty.call(map, n));
+            if (hit !== undefined) return map[hit] === 'chef' ? 'chef' : 'barista';
+            // Never throws: a ticket must not be lost over the wait estimate's settings.
+            const pizzas = window.etaModel && window.etaModel.pizzaKeys;
+            return Array.isArray(pizzas) && pizzas.some(p => p && full.toLowerCase().includes(p)) ? 'chef' : 'barista';
+        }
+
         // Both boards' tickets are one write, and what comes back is the server's answer to it.
         // It goes last, so once there is a ticket the customer's record is there too.
         //
@@ -4544,9 +4579,7 @@
             const tickets = {};
             let baristaItems = {}; let chefItems = {};
             for (let itemName in cartObj) {
-                let baseName = itemName.split(" (")[0]; 
-                let routing = window.itemRoutingMap[baseName] || 'barista';
-                if(routing === 'chef') { chefItems[itemName] = cartObj[itemName]; } 
+                if (stationFor(itemName, cartObj[itemName]) === 'chef') { chefItems[itemName] = cartObj[itemName]; }
                 else { baristaItems[itemName] = cartObj[itemName]; }
             }
             const timeStr = new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
