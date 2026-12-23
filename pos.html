@@ -1281,7 +1281,7 @@
     <!-- Watches for a newer deploy and offers a reload. This screen may be open
          all day, and the service worker only applies a new build on the next
          open. Keep data-build in step with build.json — npm test checks it. -->
-    <script src="/build-check.js" data-build="2026-11-26.1"></script>
+    <script src="/build-check.js" data-build="2026-12-23.1"></script>
     <!-- The app's own way of saying something. alert() blocks the event loop, which
          on a till means it stops receiving orders while it is up. See dialogs.js. -->
     <script src="/dialogs.js"></script>
@@ -2713,8 +2713,12 @@
                     // gate in acceptWebOrder is what refuses, and this is that refusal made
                     // visible before a thumb reaches it. The way past it sits underneath.
                     const held = o.orderType !== 'Dine-in' && amt == null && !attested;
-                    const acc = document.getElementById('acc-' + id);
-                    if (acc){ acc.disabled = held; }
+                    // While one is being accepted or rejected its card says so, and neither
+                    // button can be pressed again (see withWebOrder).
+                    const doing = (window._webActing || {})[id];
+                    const acc = document.getElementById('acc-' + id), rej = document.getElementById('rej-' + id);
+                    if (acc){ acc.disabled = held || !!doing; acc.innerText = doing === 'accept' ? 'Accepting…' : 'Accept'; }
+                    if (rej){ rej.disabled = !!doing; rej.innerText = doing === 'reject' ? 'Rejecting…' : 'Reject'; }
                     const pay = document.getElementById('pay-' + id);
                     if (pay) pay.innerHTML = held
                         ? '<button class="btn btn-secondary" style="width:100%; margin-top:10px;" onclick="window.markWebOrderPaid(\'' + id + '\')">Payment received \u2014 confirm by hand</button>'
@@ -2878,6 +2882,7 @@
             area.appendChild(toast);
             if (autoDismissMs) setTimeout(() => { try { toast.remove(); } catch(e){} }, autoDismissMs);
             if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
+            return toast;
         }
 
         function archivePOSTable(tableID, tableData, method, phone) {
@@ -2997,7 +3002,7 @@
                         <div id="cr-${id}">${contactRow(o, verified, id)}</div>
                         <div style="display: flex; gap: 10px; margin-top: 12px;">
                             <button id="acc-${id}" class="btn btn-primary" style="flex: 2;" onclick="window.acceptWebOrder('${id}')">Accept</button>
-                            <button class="btn btn-secondary" style="flex: 1;" onclick="window.rejectWebOrder('${id}')">Reject</button>
+                            <button id="rej-${id}" class="btn btn-secondary" style="flex: 1;" onclick="window.rejectWebOrder('${id}')">Reject</button>
                         </div>
                         <div id="pay-${id}"></div>
                     </div>`;
@@ -3094,75 +3099,165 @@
             return lines.join('\n');
         }
 
-        // ===== A WEB ORDER IS TAKEN ONCE =====
-        // Accept and Reject both end by deleting the order from the queue, and both used
-        // to do everything else first: send the ticket, add the items to the table, write
-        // the ledger line, write the bill, record the refund owed — and only then remove
-        // the order, with a plain remove() that succeeds whether or not the order is
-        // still there. The guard against doing it twice (_webActing) is a variable in one
-        // till's memory.
+        // ===== A WEB ORDER LEAVES THE QUEUE ONCE THE KITCHEN HAS IT =====
         //
-        // There are two tills, and a new web order chimes on both. Accepted on both —
-        // two people reaching for the same card — the kitchen got the ticket twice, a
-        // dine-in table got every item twice and a bill of double the order, a takeaway
-        // confirmed by hand got two lines in the cash-up, and History got two bills.
-        // Rejected on both, a paid order was written into Refunds Due twice.
+        // A new web order chimes on both tills, and Accept and Reject used to do all their
+        // work and then delete the order with a plain remove(). Pressed on both, that was two
+        // tickets, a dine-in table with every item on it twice, two bills, two refunds owed.
         //
-        // So the order is TAKEN first, in a transaction on its own node: the till whose
-        // transaction removes it goes on, and any other finds it gone and is told so.
-        // Nothing reaches the kitchen or the books until the server has said which till
-        // that is.
+        // So the order was TAKEN first, in a transaction on its own node that only one till
+        // can win. That ended the doubles and began losing orders. The connection dropped as
+        // Accept was pressed on an order for pizzas: the server took it off the queue, and the
+        // answer never reached the till. An unanswered transaction comes back as an error, so
+        // the till said nothing had been sent and to try again — over an empty list. The order
+        // was in no queue, on no board and in no book. A page reloaded in that gap, or a phone
+        // that died in it, would have done the same.
         //
-        // It also hands back the order AS THE SERVER HAD IT at that instant, and that is
-        // the copy whose payment state is trusted. The copy on this screen can be a
-        // moment behind: a credit matched and booked (by this till's sweep or the other's)
-        // while Accept was being tapped used to get a second, unverified line from here,
-        // and one that landed while the Reject question was up was rejected as unpaid —
-        // the customer's money in the account and no refund owed to anybody.
-        function takeWebOrder(id){
+        // The order goes last now, so whatever goes wrong first leaves it where it can be seen:
+        //
+        //   hold   orders/active/webHold/{id}: this till is dealing with it. Another waits.
+        //   send   (Accept) the tickets, and the server's word that the kitchen has them.
+        //   take   it comes off the queue.
+        //   book   the table, the ledger, the bill, the refund.
+        //
+        // The hold carries the number the tickets go out under and whether they have gone, so
+        // a till that picks up where another stopped does not make the kitchen cook it twice.
+        // One that nobody finishes is passed on after WEB_HOLD_MS.
+        //
+        // Left over: a till cut off while sending still sends when it is back, however late.
+        // If another has finished the order by then it lands on the same ticket, and a ticket
+        // the kitchen had already finished shows again.
+        const WEB_HOLD_MS = 30000;
+
+        // AN ERROR FROM A TRANSACTION IS NOT AN ANSWER. The SDK cancels one it has sent and
+        // not heard back about, and the error is the same whether the server applied it or
+        // never saw it (see settleTablePayment). So it is sent again until something does
+        // answer, and every body here is one that can safely land on top of itself. Refused
+        // by the rules is an answer. `cut` says at least one attempt went without one.
+        function untilAnswered(send){
             return new Promise(resolve => {
-                let had = null;
-                try {
-                    db.ref('orders/pendingWeb/' + id).transaction(function(cur){
-                        // Runs more than once; only the last run commits, so `had` is
-                        // set or cleared on every pass.
-                        if (!cur){ had = null; return; }
-                        had = cur;
-                        return null;
-                    }, function(err, committed){
-                        if (err) resolve({ ok: false, failed: true });
-                        else if (!committed || !had) resolve({ ok: false, gone: true });
-                        else resolve({ ok: true, order: JSON.parse(JSON.stringify(had)) });
-                    });
-                } catch(e){ resolve({ ok: false, failed: true }); }
+                let tries = 0, cut = false;
+                const attempt = function(){
+                    tries++;
+                    try {
+                        send(function(err, committed){
+                            if (!err) return resolve({ committed: !!committed, cut: cut });
+                            const refused = /permission/i.test(String(err.code || err.message || err));
+                            if (refused || tries >= 30) return resolve({ failed: true });
+                            cut = true;
+                            setTimeout(attempt, Math.min(5000, 400 * tries));
+                        });
+                    } catch(e){ resolve({ failed: true }); }
+                };
+                attempt();
             });
+        }
+
+        async function holdWebOrder(id){
+            const since = Date.now();
+            const number = db.ref().push().key;             // for the tickets, unless they have one
+            for (;;){
+                let gone = false, hold = null;
+                const r = await untilAnswered(cb => db.ref('orders/active/webHold/' + id).transaction(function(cur){
+                    hold = null;
+                    gone = !window.pendingWebOrders[id];
+                    const theirs = cur && cur.till !== window._tillId && serverNow() - (cur.at || 0) < WEB_HOLD_MS;
+                    if (gone || theirs) return;
+                    hold = { till: window._tillId, at: firebase.database.ServerValue.TIMESTAMP,
+                             ticket: (cur && cur.ticket) || number, sent: !!(cur && cur.sent) };
+                    return hold;
+                }, cb, false));
+                if (r.failed) return { failed: true };
+                // This screen's list is as new as the answer that has just come down the same
+                // connection, so an order another till finished first is gone from it by now.
+                if (r.committed && window.pendingWebOrders[id]) return { ok: true, ticket: hold.ticket, sent: hold.sent };
+                if (r.committed) releaseWebOrder(id);
+                if (r.committed || gone) return { gone: true };
+                if (Date.now() - since > 2 * WEB_HOLD_MS) return { failed: true };
+                await new Promise(next => setTimeout(next, 700));       // another till is on it: see how it ends
+            }
+        }
+        function releaseWebOrder(id){
+            // Another till's is left alone. null is answered with null: this till keeps no copy
+            // of the hold, so null is what it sees first, and stopping there would never ask
+            // the server.
+            try {
+                db.ref('orders/active/webHold/' + id).transaction(function(cur){
+                    return (cur && cur.till && cur.till !== window._tillId) ? undefined : null;
+                }, function(){}, false);
+            } catch(e){}
+        }
+
+        // Hands back the order AS THE SERVER HAD IT at that instant, and that is the copy whose
+        // payment state is trusted. The copy on this screen can be a moment behind: a credit
+        // matched and booked (by this till's sweep or the other's) while Accept was being
+        // tapped used to get a second, unverified line from here, and one that landed while
+        // the Reject question was up was rejected as unpaid — the customer's money in the
+        // account and no refund owed to anybody.
+        async function takeWebOrder(id){
+            let had = null;
+            const r = await untilAnswered(cb => db.ref('orders/pendingWeb/' + id).transaction(function(cur){
+                if (!cur) return;
+                had = cur;
+                return null;
+            }, cb, false));
+            if (r.failed) return { failed: true };
+            if (r.committed) return { ok: true, order: had };
+            if (!r.cut || !had) return { gone: true };
+            // Gone, after an attempt of this till's own that went unanswered. If the hold is
+            // still this till's then nobody else has touched the order, and that attempt is
+            // what took it.
+            let mine = false;
+            await untilAnswered(cb => db.ref('orders/active/webHold/' + id).transaction(function(cur){
+                mine = !!cur && cur.till === window._tillId;
+                return cur;
+            }, cb, false));
+            return mine ? { ok: true, order: had } : { gone: true };
         }
         function webOrderNotTaken(taken, verb){
             if (taken.gone) ilaToast('That order has already been dealt with on another till');
-            else ilaTell('The order was not ' + verb, 'It could not be taken off the queue, so nothing was sent or recorded. Check the connection and try again.');
+            else ilaTell('The order was not ' + verb + 'ed', 'Nothing was sent or recorded. Check the connection, and try again if it is still in the list.');
         }
 
-        window.acceptWebOrder = async function(id) {
-            const submitted = window.pendingWebOrders[id];
-            if (!submitted) return;
+        // One thing at a time to one order, and its card says which. `act` calls begin() once
+        // any question has been answered, and returns true when it did what was asked.
+        async function withWebOrder(id, verb, act){
+            const order = window.pendingWebOrders[id];
             if (!window._webActing) window._webActing = {};
-            if (window._webActing[id]) return;              // already accepting/rejecting this one
-            window._webActing[id] = true;
-            setTimeout(function(){ delete window._webActing[id]; }, 3000);
+            if (!order || window._webActing[id]) return;    // already accepting/rejecting this one
+            window._webActing[id] = verb;
+            let waiting = null, timer = null;
+            const begin = function(){
+                renderWebVerifyBadges();                    // draws the buttons
+                // A till that looks stuck gets reloaded, or the order gets entered again by
+                // hand while this one is still on its way. Up for as long as it is true.
+                timer = setTimeout(function(){
+                    waiting = showToast('Still ' + verb + 'ing this order', 'The connection is slow, or another till is on it. This finishes by itself: keep this page open, and do not enter the order again.');
+                }, 4000);
+            };
+            try {
+                const ok = await act(id, order, begin);
+                if (ok && waiting) showToast('Order ' + verb + 'ed', verb === 'accept' ? 'The kitchen has it.' : 'It is off the list.', 8000);
+            } finally {
+                clearTimeout(timer);
+                if (waiting) waiting.remove();
+                delete window._webActing[id];
+                renderWebVerifyBadges();
+            }
+        }
+        window.acceptWebOrder = function(id){ return withWebOrder(id, 'accept', acceptHeldOrder); };
+        window.rejectWebOrder = function(id){ return withWebOrder(id, 'reject', rejectHeldOrder); };
 
+        async function acceptHeldOrder(id, submitted, begin) {
             // Price it from the menu before anything downstream trusts a number. If the menu
             // has no items yet (a cold start on a bad connection) there is nothing to check
             // against, so don't pretend to: hold the order rather than wave it through.
             if (!window.itemPriceMap || Object.keys(window.itemPriceMap).length === 0){
-                delete window._webActing[id];
                 ilaTell("Menu not loaded yet", "This order's prices can't be checked against it. Wait for the menu to appear and try again.");
                 return;
             }
             const rp = repriceWebOrder(submitted);
-            if (rp.mismatch && !await ilaAsk('Price has changed', repriceWarning(rp) + '\n\nAccept at the MENU price of \u20b9' + rp.total + '?', { ok: 'Accept menu price', cancel: 'Cancel' })){
-                delete window._webActing[id];
-                return;
-            }
+            if (rp.mismatch && !await ilaAsk('Price has changed', repriceWarning(rp) + '\n\nAccept at the MENU price of \u20b9' + rp.total + '?', { ok: 'Accept menu price', cancel: 'Cancel' })) return;
             // Everything from here uses the menu's prices, not the browser's.
             const order = Object.assign({}, submitted, { items: rp.items, total: rp.total });
 
@@ -3186,7 +3281,6 @@
             // notification carrying the amount and the account it was billed to, straight
             // to the one screen that can clear it.
             if (order.gated && !window.webOrderCleared(order)){
-                delete window._webActing[id];
                 ilaTell('Payment not confirmed yet',
                         'No bank credit has matched this order, and nobody has confirmed the money arrived. Takeaway and delivery are paid before anything is made.\n\n' +
                         'If you can see the payment — in the bank app, or on the customer’s own phone — use "Payment received" on this order first.\n\n' +
@@ -3194,20 +3288,34 @@
                 return;
             }
 
-            // Take it — see takeWebOrder. From here on this till is the only one acting on
-            // this order, and what the SERVER says about its payment is what is believed.
+            // Hold it, send it, take it: see holdWebOrder. Until it is taken it is still in the
+            // queue, so every way out of here before that leaves it to be accepted again.
+            begin();
+            const hold = await holdWebOrder(id);
+            if (!hold.ok){ webOrderNotTaken(hold, 'accept'); return; }
+
+            if (!hold.sent){
+                try {
+                    await dispatchToKitchen(order.items, order.tableOrAddress, order.notes || "", "Web App", order.trackId || null, { id: id, ticket: hold.ticket });
+                } catch(e) {
+                    console.error("Kitchen dispatch error", e);
+                    releaseWebOrder(id);
+                    webOrderNotTaken({ failed: true }, 'accept');
+                    return;
+                }
+            }
+
             const taken = await takeWebOrder(id);
-            if (!taken.ok){
-                delete window._webActing[id];
-                webOrderNotTaken(taken, 'accepted');
+            if (taken.failed){
+                // The hold stays, and says the kitchen has it.
+                ilaTell('The kitchen has this order', 'It could not be taken off the list, so it is not on the books yet. Check the connection, then press Accept again to finish it. The kitchen will not get it twice.');
                 return;
             }
+            releaseWebOrder(id);
+            if (!taken.ok){ webOrderNotTaken(taken, 'accept'); return; }
+            // What the SERVER says about its payment is what is believed.
             order.payment = taken.order.payment || null;
             order.manualPaid = taken.order.manualPaid || null;
-
-            try {
-                dispatchToKitchen(order.items, order.tableOrAddress, order.notes || "", "Web App", order.trackId || null);
-            } catch(e) { console.error("Kitchen dispatch error", e); }
 
             // A dine-in web order is not money yet — the customer settles on the POS QR at the
             // end, like any walk-in. Open it as a table instead of writing it into the ledger,
@@ -3222,7 +3330,7 @@
                 db.ref('pos/activeTables/' + tid + '/total').set(firebase.database.ServerValue.increment(parseFloat(order.total) || 0));
                 if (order.notes) db.ref('pos/activeTables/' + tid + '/notes').transaction(c => c ? c + " | " + order.notes : order.notes);
                 closeModal('web-orders-modal');
-                return;
+                return true;
             }
 
             // Takeaway/delivery is prepaid. If the credit already landed it was booked the moment
@@ -3351,16 +3459,10 @@
             gstAutoIssue({ key: billKey, label: localBill.table, source: 'web', at: localBill.id,
                            items: order.items, total: order.total, method: 'UPI', vpas: webVPAs, phone: order.phone || null });
             closeModal('web-orders-modal');
-        };
+            return true;
+        }
 
-        window.rejectWebOrder = async function(id) {
-            const order = window.pendingWebOrders[id];
-            if (!order) return;
-            if (!window._webActing) window._webActing = {};
-            if (window._webActing[id]) return;
-            window._webActing[id] = true;
-            setTimeout(function(){ delete window._webActing[id]; }, 3000);
-
+        async function rejectHeldOrder(id, order, begin) {
             // Prepaid means a rejected order can ALREADY BE PAID. The money was booked the
             // moment the credit matched, so it is safely in the ledger either way — what
             // rejecting adds is a DEBT. Record it as a task with everything needed to pay it
@@ -3374,11 +3476,20 @@
                 : 'Reject this web order?';
             if (!await ilaAsk("Reject this order?", msg, { ok: "Reject", cancel: "Keep" })) return;
 
-            // Take it — see takeWebOrder — and believe the server about the money. The
-            // question above was answered against the copy on this screen, and a credit
+            // Hold it, then take it (see holdWebOrder), and believe the server about the money.
+            // The question above was answered against the copy on this screen, and a credit
             // can have been matched and booked while it was up.
+            begin();
+            const hold = await holdWebOrder(id);
+            if (!hold.ok){ webOrderNotTaken(hold, 'reject'); return; }
+            if (hold.sent){
+                // The hold stays, and says the kitchen has it.
+                ilaTell('The kitchen already has this order', 'It was accepted, and the till lost its connection before it could finish. Press Accept to finish it. The kitchen will not get it twice.');
+                return;
+            }
             const taken = await takeWebOrder(id);
-            if (!taken.ok){ webOrderNotTaken(taken, 'rejected'); return; }
+            releaseWebOrder(id);
+            if (!taken.ok){ webOrderNotTaken(taken, 'reject'); return; }
             const paid = (taken.order.payment && taken.order.payment.ref) ? taken.order.payment : null;
             const amt = paid ? (parseFloat(paid.amount) || parseFloat(order.total) || 0) : 0;
             if (paid && !seenPaid){
@@ -3424,8 +3535,10 @@
 
             delete window.pendingWebOrders[id];
             if(Object.keys(window.pendingWebOrders).length === 0) closeModal('web-orders-modal');
-            else window.openWebOrders();
-        };
+            // Not reopened over whatever they went on to while this was on its way.
+            else if(document.getElementById('web-orders-modal').classList.contains('active')) window.openWebOrders();
+            return true;
+        }
 
         function saveLocalCart() {
             localStorage.setItem('ila_pos_cart', JSON.stringify(window.cart));
@@ -4418,7 +4531,17 @@
             }
         };
 
-        function dispatchToKitchen(cartObj, destination, notes, source, trackId) {
+        // Both boards' tickets are one write, and what comes back is the server's answer to it.
+        // It goes last, so once there is a ticket the customer's record is there too.
+        //
+        // `web` is { id, ticket } for a web order, which can be sent a second time: by a till
+        // that lost its connection, or by the one that picked up after it (see holdWebOrder).
+        // Its tickets go out under the number the order was given, so a second sending lands on
+        // the first. The mark that they have gone is in the same write, so neither is ever
+        // there without the other.
+        function dispatchToKitchen(cartObj, destination, notes, source, trackId, web) {
+            const ticket = web ? web.ticket : db.ref().push().key;
+            const tickets = {};
             let baristaItems = {}; let chefItems = {};
             for (let itemName in cartObj) {
                 let baseName = itemName.split(" (")[0]; 
@@ -4431,11 +4554,12 @@
             if (!trackId) trackId = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2,7);
             const extra = { trackId: trackId };
             if (Object.keys(baristaItems).length > 0) {
-                db.ref('orders/active/barista').push(Object.assign({ items: baristaItems, destination: destination, notes: notes, source: source, time: timeStr, createdAt: firebase.database.ServerValue.TIMESTAMP }, extra));
+                tickets['barista/' + ticket] = Object.assign({ items: baristaItems, destination: destination, notes: notes, source: source, time: timeStr, createdAt: firebase.database.ServerValue.TIMESTAMP }, extra);
             }
             if (Object.keys(chefItems).length > 0) {
-                db.ref('orders/active/chef').push(Object.assign({ items: chefItems, destination: destination, notes: notes, source: source, time: timeStr, createdAt: firebase.database.ServerValue.TIMESTAMP }, extra));
+                tickets['chef/' + ticket] = Object.assign({ items: chefItems, destination: destination, notes: notes, source: source, time: timeStr, createdAt: firebase.database.ServerValue.TIMESTAMP }, extra);
             }
+            if (web) tickets['webHold/' + web.id + '/sent'] = true;
             // track record: status starts at 'preparing' here (it's being dispatched to the kitchen now).
             // Record how many stations this order spans, so it only shows 'ready' when ALL are done.
             const stationCount = (Object.keys(chefItems).length>0?1:0) + (Object.keys(baristaItems).length>0?1:0);
@@ -4480,7 +4604,7 @@
                     db.ref('orders/tableIndex/' + publicTrackLabel + '/' + trackId).set(firebase.database.ServerValue.TIMESTAMP);
                 }
             } catch(e){}
-            return trackId;
+            return db.ref('orders/active').update(tickets);
         }
 
         window.sendOrder = function(tableID) {

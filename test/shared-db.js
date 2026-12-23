@@ -16,13 +16,20 @@
 //     computed from, and is REFUSED AND RE-RUN if the server's value is no longer
 //     that — with the server's value, as many times as it takes. Returning undefined
 //     aborts it. Two tills racing for one claim is exactly this loop.
+//   - a page holds what it is listening to and nothing else. A transaction anywhere
+//     else runs with null first, and one that returns undefined to that stops there,
+//     without the server ever being asked.
+//   - one connection, in order, both ways: a page's requests are dealt with one after
+//     another, and whatever the server told it before answering one reaches it before
+//     the answer does.
 //   - a multi-path update is all or nothing, and a refused one is rolled back out of
 //     the page's copy.
 //   - server values (TIMESTAMP, increment) are resolved by the server.
 //   - a transaction that has been SENT when the connection is cut is cancelled with
 //     Error('disconnect') — and that error is the same whether the server applied the
 //     write or never saw it. window.__cutTxn = { prefix, list: ['landed' | 'lost', …] }
-//     cuts the next transactions under `prefix` that way, one entry per attempt.
+//     cuts the next transactions under `prefix` that way, one entry per attempt;
+//     'through' lets one pass. An array of those cuts in more than one place.
 //
 // `rules` is the one piece of database.rules.json these suites need: a function the
 // server asks before committing. It is handed the tree as it WOULD be and returns a
@@ -86,7 +93,8 @@ function createServer(seed, opts) {
     rules: opts.rules || null,
     now: opts.now || (() => Date.now()),
     // A test can make the server slow for one kind of request. Awaited before the
-    // request is looked at, so whatever it holds back has not happened yet.
+    // request is looked at, so whatever it holds back has not happened yet, and nor has
+    // anything the same page sent after it.
     gate: null,
     get: (p) => clone(getAt(srv.root, p)),
   };
@@ -110,8 +118,16 @@ function createServer(seed, opts) {
     return { ok: true, changes };
   }
 
-  async function handle(client, req) {
-    if (srv.gate) await srv.gate(req, client);
+  function handle(client, req) {
+    const answered = client.asked.then(async () => {
+      if (srv.gate) await srv.gate(req, client);
+      return answerTo(client, req);
+    });
+    client.asked = answered.catch(() => {});
+    if (req.op === 'hello') return answered;
+    return answered.then(async (answer) => { await client.queue; return answer; });
+  }
+  function answerTo(client, req) {
     if (req.op === 'hello') { client.live = true; return { root: clone(srv.root), now: srv.now() }; }
     if (req.op === 'write') {
       const r = commit(req.writes, client.name);
@@ -136,7 +152,7 @@ function createServer(seed, opts) {
   srv.commit = commit;
 
   srv.attach = async (page, name) => {
-    const client = { name, page, live: false, queue: Promise.resolve() };
+    const client = { name, page, live: false, queue: Promise.resolve(), asked: Promise.resolve() };
     // In order, and never in parallel: a page must see the server's writes in the
     // order the server made them.
     client.push = (changes) => {
@@ -265,6 +281,15 @@ const CLIENT = `
     });
   });
 
+  // Is this path one the page is being kept up to date on? Under a query that keeps only
+  // some of a list, that is the children it has kept.
+  const heard = (p) => listeners.some(l => {
+    if (!(l.path === '' || p === l.path || p.indexOf(l.path + '/') === 0)) return false;
+    if (!l.q.limitToLast && !l.q.limitToFirst) return true;
+    const child = parts(p)[parts(l.path).length];
+    return !!child && ordered(getAt(local, l.path), l.q).indexOf(child) >= 0;
+  });
+
   const transact = (p, fn, cb, applyLocally) => new Promise((resolve) => {
     whenReady(() => {
       const finish = (err, committed, v) => {
@@ -272,20 +297,22 @@ const CLIENT = `
         if (cb) { try { cb(err, committed, s); } catch (e) { setTimeout(() => { throw e; }, 0); } }
         resolve({ committed: committed, snapshot: s });
       };
+      const known = heard(p);
+      const show = (v) => { if (known) { setAt(local, p, v); fire([p]); } };
       const attempt = (base, tries) => {
         window.__txnRuns++;
         let next;
         try { next = fn(clone(base)); } catch (e) { return finish(e, false, base); }
         if (next === undefined) {
           // Aborted. Whatever this till had shown in the meantime goes back.
-          setAt(local, p, base); fire([p]);
+          show(base);
           return finish(null, false, base);
         }
-        if (applyLocally !== false) { setAt(local, p, clone(next)); fire([p]); }
-        const cutting = window.__cutTxn;
-        if (cutting && cutting.list && cutting.list.length && p.indexOf(cutting.prefix) === 0) {
-          const how = cutting.list.shift();
-          const back = (v) => { setAt(local, p, v); fire([p]); finish(Object.assign(new Error('disconnect'), { code: 'disconnect' }), false, v); };
+        if (applyLocally !== false) show(clone(next));
+        const cutting = [].concat(window.__cutTxn || []).find(c => c.list && c.list.length && p.indexOf(c.prefix) === 0);
+        const how = cutting ? cutting.list.shift() : 'through';
+        if (how !== 'through') {
+          const back = (v) => { show(v); finish(Object.assign(new Error('disconnect'), { code: 'disconnect' }), false, v); };
           // lost: it never reached the server, and the till's copy goes back to what it was
           if (how !== 'landed') return setTimeout(() => back(clone(base)), 30);
           // landed: the server has it, the till was never told — and sees the truth once it is back
@@ -295,11 +322,11 @@ const CLIENT = `
         window.__rpc({ op: 'txn', path: p, base: JSON.stringify(clone(base)), value: clone(next) }).then(r => {
           if (r.ok) { setAt(local, p, r.value); fire([p]); return finish(null, true, r.value); }
           if (r.retry && tries < 25) { setAt(local, p, r.current); fire([p]); return attempt(r.current, tries + 1); }
-          setAt(local, p, clone(base)); fire([p]);
+          show(clone(base));
           finish(denied(r.error || 'maxretry'), false, base);
         });
       };
-      attempt(clone(getAt(local, p)), 0);
+      attempt(known ? clone(getAt(local, p)) : null, 0);
     });
   });
 

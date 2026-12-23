@@ -415,6 +415,62 @@ async function race(base) {
     return results;
   });
 
+  // --- the hand-off of a web order (see holdWebOrder). The hold is a node no till is
+  //     listening to, so every body on it is given null first, whatever the server has.
+  const hold = (path, till) => (till === 'A' ? A : B).evaluate(([p, me]) => window.db.ref(p).transaction(
+    c => ((c && c.till !== me) ? undefined : { till: me }), undefined, false).then(r => r.committed), [path, till]);
+  const release = (path, till) => (till === 'A' ? A : B).evaluate(([p, me]) => window.db.ref(p).transaction(
+    c => ((c && c.till && c.till !== me) ? undefined : null), undefined, false).then(r => r.committed), [path, till]);
+  out.held = await Promise.all([hold('r/hold/o1', 'A'), hold('r/hold/o1', 'B')]);
+  const holder = out.held[0] ? 'A' : 'B', other = out.held[0] ? 'B' : 'A';
+  out.heldBy = (await read('r/hold/o1/till')) === holder;
+  await release('r/hold/o1', other);
+  out.othersRelease = await read('r/hold/o1');
+  // the release as it would read more naturally, and does nothing
+  await (holder === 'A' ? A : B).evaluate(([p, me]) => window.db.ref(p).transaction(
+    c => ((c && c.till === me) ? null : undefined), undefined, false), ['r/hold/o1', holder]);
+  out.naturalRelease = await read('r/hold/o1');
+  await release('r/hold/o1', holder);
+  out.ownRelease = await read('r/hold/o1');
+
+  // Both tills listen to the list of orders. One takes an order off it and lets go of its
+  // hold; the other is asking for that hold. When it gets it, is the order still on its list?
+  await both(() => { window.list = {}; return new Promise(r => window.db.ref('r/list').on('value', s => { window.list = s.val() || {}; r(); })); });
+  out.behind = [];
+  for (let i = 0; i < 8; i++) {
+    const id = 'o' + i;
+    await A.evaluate((o) => window.db.ref('r').update({ ['list/' + o]: { n: 1 }, ['held/' + o]: { till: 'A' } }), id);
+    await B.waitForFunction((o) => window.list[o], id);
+    const [, late] = await Promise.all([
+      A.evaluate(async (o) => {
+        await window.db.ref('r/list/' + o).transaction(c => (c ? null : undefined), undefined, false);
+        await window.db.ref('r/held/' + o).transaction(c => ((c && c.till !== 'A') ? undefined : null), undefined, false);
+      }, id),
+      B.evaluate(async (o) => {
+        for (;;) {
+          const r = await window.db.ref('r/held/' + o).transaction(c => ((c && c.till !== 'B') ? undefined : { till: 'B' }), undefined, false);
+          if (r.committed) return !!window.list[o];
+          await new Promise(next => setTimeout(next, 1));
+        }
+      }, id)]);
+    out.behind.push(late);
+  }
+
+  // Tickets, and the mark that they have gone, in one write that is cut off in the air. A
+  // plain write is not cancelled: the SDK sends it again itself, and answers then.
+  out.cutWrite = await A.evaluate(async () => {
+    const results = [];
+    for (let i = 0; i < 6; i++) {
+      const p = window.db.ref('r/active').update({ ['chef/t' + i]: { n: i }, ['hold/o' + i + '/sent']: true });
+      await new Promise(r => setTimeout(r, i * 2));
+      window.db.goOffline();
+      setTimeout(() => window.db.goOnline(), 60);
+      results.push(await p.then(() => 'answered', e => 'error:' + (e && e.message)));
+    }
+    const there = (await window.db.ref('r/active').once('value')).val() || {};
+    return { results, tickets: Object.keys(there.chef || {}).length, marks: Object.keys(there.hold || {}).length };
+  });
+
   await browser.close();
   return out;
 }
@@ -528,6 +584,19 @@ async function race(base) {
     check('and a payment stamped with its own id, made again after the cut, is on the table once',
           two.cut.every(r => r.paid === 100), JSON.stringify(two.cut));
     note('that is what lets pos.html make a settlement again instead of guessing whether it landed');
+
+    check('two tills reaching for one web order at once: one holds it, and the hold names that one',
+          wins(two.held) === 1 && two.heldBy === true, JSON.stringify(two.held));
+    check('a till letting go of a hold that is not its own leaves it alone', !!two.othersRelease, JSON.stringify(two.othersRelease));
+    check('and letting go of its own clears it', two.ownRelease === null, JSON.stringify(two.ownRelease));
+    check('but not when null is answered with undefined: that never reaches the server',
+          !!two.naturalRelease, JSON.stringify(two.naturalRelease));
+    note('nothing listens to the hold, so null is the first thing the transaction is given');
+    check('a till given the hold already knows the order has gone, when it has',
+          two.behind.length === 8 && two.behind.every(late => late === false), JSON.stringify(two.behind));
+    note('or it would send the kitchen an order another till had just finished with');
+    check('tickets cut off in the air are sent again by the SDK, with their mark, and then answered for',
+          two.cutWrite.results.every(r => r === 'answered') && two.cutWrite.tickets === 6 && two.cutWrite.marks === 6, JSON.stringify(two.cutWrite));
   }
 
   server.close();

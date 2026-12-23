@@ -851,6 +851,31 @@ const TOGETHER = {};
           !(await canWrite('orders/pendingWeb/staffside/manualPaid', 'cashier', { by: '', at: Date.now() })) &&
           !(await canWrite('orders/pendingWeb/staffside/manualPaid', 'cashier', true)));
 
+    const peek = async (path) => {
+      const r = await fetch(BASE + '/' + path + '.json?ns=' + NS, { headers: { Authorization: 'Bearer owner' } });
+      return r.json();
+    };
+
+    // ACCEPTING A WEB ORDER LEANS ON THIS ONE. The till holds the order in a transaction
+    // under orders/active before it does anything with it, and a transaction needs to READ
+    // the node as well as write it. The coverage above cannot tell: it files the hold as a
+    // write, because the pages have no listener on it. If orders/active is ever narrowed
+    // to the two boards, no web order can be accepted, so it is asked by name.
+    const HELD = { till: 'a1b2c3', at: Date.now(), ticket: '-Oabc', sent: false };
+    check('a till can hold a web order, and see who is holding one',
+          (await canWrite('orders/active/webHold/staffside', 'cashier', HELD)) &&
+          (await canRead('orders/active/webHold/staffside', 'cashier')));
+    const handed = await call('PATCH', 'orders/active', 'cashier', {
+      'chef/-Oabc': { items: { Margherita: { qty: 1, price: 480 } }, destination: 'Takeaway' },
+      'webHold/staffside/sent': true });
+    check('and can put the tickets on the board and mark them gone in one write',
+          handed === 200 && (await peek('orders/active/webHold/staffside/sent')) === true &&
+          (await peek('orders/active/chef/-Oabc')) !== null, 'status ' + handed);
+    check('and nobody outside can hold one, see one held, or let one go',
+          !(await canWrite('orders/active/webHold/staffside', 'anon', HELD)) &&
+          !(await canRead('orders/active/webHold/staffside', 'anon')) &&
+          (await call('DELETE', 'orders/active/webHold/staffside', 'anon')) !== 200);
+
     // THE TILL'S BOOKING LEANS ON THIS ONE, so it is asked by name.
     //
     // A matched web payment is booked in ONE multi-path write: the marker on the order,
@@ -861,10 +886,6 @@ const TOGETHER = {};
     // payment is not an order. One refused path refuses the write, and the ledger line
     // goes down with it. If this ever stops being true, pos.html double-books again.
     const mark = { ref: '512345678901', amount: 250, at: Date.now(), payId: 'web_tk1' };
-    const peek = async (path) => {
-      const r = await fetch(BASE + '/' + path + '.json?ns=' + NS, { headers: { Authorization: 'Bearer owner' } });
-      return r.json();
-    };
     check('a payment cannot be written onto an order that has gone',
           !(await canWrite('orders/pendingWeb/goneAlready/payment', 'cashier', mark)) &&
           (await peek('orders/pendingWeb/goneAlready')) === null);

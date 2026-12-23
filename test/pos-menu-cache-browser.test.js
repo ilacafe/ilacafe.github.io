@@ -307,7 +307,8 @@ const rows = (tab) => tab.evaluate(() => document.querySelectorAll('.menu-row,.c
     // could ask the question that actually matters offline — not "did a tap register"
     // but "did the order go anywhere". The real SDK holds these in memory and flushes
     // them on reconnect, which is the SDK's job and not what is under test; whether
-    // pos.html gets far enough to issue them at all, with no connection, is.
+    // pos.html gets far enough to issue them at all, with no connection, is. An update
+    // is remembered as every path in it: both stations' tickets go out in one.
     await off.addInitScript(`
       (() => {const noop=()=>{};const chain=()=>new Proxy(function(){},{get:()=>chain(),apply:()=>chain()});
        const snap=v=>({val:()=>v,exists:()=>v!=null,forEach:()=>{},numChildren:()=>0,key:null});
@@ -321,7 +322,8 @@ const rows = (tab) => tab.evaluate(() => document.querySelectorAll('.menu-row,.c
          orderByChild:()=>s,orderByKey:()=>s,limitToLast:()=>s,limitToFirst:()=>s,
          startAt:()=>s,endAt:()=>s,equalTo:()=>s,
          push:v=>{if(v!==undefined)rec('push',q);const n=mk(q+'/pushed');n.key='k'+window.__writes.length;return n;},
-         set:()=>rec('set',q),update:()=>rec('update',q),remove:()=>rec('remove',q),
+         set:()=>rec('set',q),remove:()=>rec('remove',q),
+         update:v=>{Object.keys(v||{}).forEach(k=>rec('update',(q?q+'/':'')+k));return Promise.resolve();},
          transaction:(f,cb)=>{rec('transaction',q);if(cb)cb(null,true,snap(null));
            return Promise.resolve({committed:true,snapshot:snap(null)});}};return s;};
        const db={ref:p=>mk(p||''),goOnline:noop,goOffline:noop};

@@ -76,23 +76,23 @@ const STUB = `
       set: (v) => record('set', p, v),
       update: (v) => record('update', p, v),
       remove: () => record('remove', p, null),
-      // Accept and Reject TAKE the order first, in a transaction on its own node, and
-      // go no further unless it commits (see takeWebOrder). The queue here is the one
-      // each case seeds onto the page, so that is what the transaction is run against;
-      // taking the order is recorded as the removal it is. Anything else aborts, as
-      // it always did in this stub.
+      // Accept and Reject HOLD the order, and TAKE it off the queue, each in a transaction
+      // on a node of its own (see holdWebOrder). The queue here is the one each case seeds
+      // onto the page, so that is what taking it is run against, and it is recorded as the
+      // removal it is. Anything else aborts, as it always did in this stub.
       transaction: (fn, cb) => {
-        const m = /^orders\\/pendingWeb\\/([^/]+)$/.exec(p);
-        const cur = (m && window.pendingWebOrders && window.pendingWebOrders[m[1]]) || null;
+        const m = /^orders\\/(pendingWeb|active\\/webHold)\\/([^/]+)$/.exec(p);
+        const node = !m ? {} : m[1] === 'pendingWeb' ? (window.pendingWebOrders || {}) : (window.__holds = window.__holds || {});
+        const cur = (m && node[m[2]]) || null;
         let next;
-        if (cur) { try { next = fn(JSON.parse(JSON.stringify(cur))); } catch (e) { next = undefined; } }
-        if (!cur || next === undefined) {
+        if (m) { try { next = fn(cur && JSON.parse(JSON.stringify(cur))); } catch (e) { next = undefined; } }
+        if (next === undefined) {
           const s = snapOf(cur);
           if (cb) cb(null, false, s);
           return Promise.resolve({ committed: false, snapshot: s });
         }
-        if (next === null) { delete window.pendingWebOrders[m[1]]; record('remove', p, null); }
-        else { window.pendingWebOrders[m[1]] = next; record('txn', p, next); }
+        if (next === null) { delete node[m[2]]; record('remove', p, null); }
+        else { node[m[2]] = next; record('txn', p, next); }
         const s = snapOf(next);
         if (cb) cb(null, true, s);
         return Promise.resolve({ committed: true, snapshot: s });
@@ -187,7 +187,9 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     return { ctx, page, seen };
   }
 
-  const dispatched = (seen) => seen.ops.filter(o => o.path.indexOf('orders/active/') === 0);
+  // Both boards' tickets are one update, so a ticket is a key inside a write.
+  const touched = (o) => (o.op === 'update' ? Object.keys(o.value || {}).map(k => (o.path ? o.path + '/' : '') + k) : [o.path]);
+  const dispatched = (seen) => seen.ops.filter(o => touched(o).some(p => /^orders\/active(\/(chef|barista)|$)/.test(p)));
   // A ledger line and the total it moves go in ONE root-level multi-path update, so the
   // line is not a write to a path — it is a KEY inside one. Reading it any other way
   // makes a check that passes because it never found anything.

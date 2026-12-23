@@ -22,11 +22,13 @@ const { ROOT, derivePaths, deriveWorkerPaths, unresolvedWrites, suite } = requir
 
 const { check, note, done } = suite('Write-only paths — recorded and unreadable');
 
-// Written on purpose with nothing reading it back. Empty, and adding to it should
-// take an argument: a record nobody can see is usually a feature half-built, not
-// a decision. Each entry needs a reason.
+// Written on purpose with nothing reading it back. Adding to it should take an
+// argument: a record nobody can see is usually a feature half-built, not a decision.
+// Each entry needs a reason.
 const DELIBERATELY_WRITE_ONLY = {
-  // 'some/path': 'why nothing needs to read this',
+  'orders/active/webHold/$key': 'a lock, not a record: which till is dealing with a web order. It is ' +
+                                'read by the transaction that takes it, which the map counts as a write',
+  'orders/active/webHold/$key/sent': 'the part of that lock that says the kitchen has the tickets',
 };
 
 const used = derivePaths();

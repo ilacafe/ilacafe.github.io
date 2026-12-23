@@ -823,13 +823,15 @@ costs money:
     multi-path write, so a booking cannot half-land and be retried on top of itself —
     and a booking that arrives after the order was accepted by hand is refused whole,
     by the order's own `.validate` (the emulator suite asks that by name).
-  - *accepting or rejecting a web order* — the order is **taken** first, in a
-    transaction on its own node, and nothing reaches the kitchen or the books unless
-    that commits. Accepted on both tills it was two tickets, a dine-in table with every
-    item on it twice, two bills; rejected on both, two rows in Refunds Due for one
-    payment. The take also hands back the order as the *server* had it, which is the
-    copy whose payment state is believed: an order paid while "Reject?" was on screen
-    used to be rejected as unpaid, with the money in the account and no refund owed.
+  - *accepting or rejecting a web order* — one till **holds** the order while it deals
+    with it, and **takes** it off the queue in a transaction on its own node; nothing
+    reaches the books unless that commits. Accepted on both tills it was two tickets, a
+    dine-in table with every item on it twice, two bills; rejected on both, two rows in
+    Refunds Due for one payment. The take also hands back the order as the *server* had
+    it, which is the copy whose payment state is believed: an order paid while "Reject?"
+    was on screen used to be rejected as unpaid, with the money in the account and no
+    refund owed. What has to happen before the take is *an accepted web order reaches
+    the kitchen*, below.
   - *cash and UPI at the counter* — the ledger line used to be written before the table
     was asked, "unconditionally". A bill open on both tills and settled on both closed
     once and was booked twice, and the till that lost said nothing. The table's
@@ -859,6 +861,29 @@ costs money:
   `test:compat` then races two real SDK clients against the emulator over the same
   primitives — including the shared token, where both are told they won — so the
   stand-in database is held to what the real one does.
+- **an accepted web order reaches the kitchen** — the take used to come first, before
+  the kitchen was told, and that was a way to lose an order. A web order for pizzas was
+  accepted and the chef never saw it: the server had taken it off the queue, and the
+  connection dropped before the answer was back. The SDK's error for that is the one it
+  gives for a request that never arrived, so the till stopped there and said the order
+  had not been accepted, over an empty list. No ticket, no bill, nothing in the history,
+  and a customer whose phone went on saying "received".
+  The order leaves the queue last now. The till puts a hold on it
+  (`orders/active/webHold/{id}`, which keeps the other till waiting), sends the tickets,
+  waits for the server to say it has them, and only then takes the order and does the
+  books — so whatever goes wrong before that, the order is still in the list. A
+  transaction cut off in the air is made again, and an order found gone after that was
+  taken by this till if the hold is still its own. The hold also carries the number the
+  tickets go out under, and the mark that they have gone is in the same write as the
+  tickets, so when a phone dies half way another till can finish the order after thirty
+  seconds without the kitchen making it twice. On a slow line the card says "Accepting…",
+  and after four seconds the till says it is still going, and not to enter the order
+  again by hand.
+  `web-order-handoff-browser` drops the line, or the phone, at each of those steps and
+  then looks at the chef's screen, the books and the queue. `test:compat` asks the real
+  SDK about the parts it leans on: two tills reaching for one hold, letting go of it, the
+  order being gone from a till's list by the time it is handed the hold, and tickets cut
+  off in the air being sent again.
 - **closing a day this till cannot see** — End Day archives the ledger the till is
   showing and then deletes `pos/ledgerEntries`. The delete needs any staff role; reading
   the ledger needs the counter's or the owner's. So a sign-in that saw "the cash-up is
