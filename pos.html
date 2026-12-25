@@ -1281,7 +1281,7 @@
     <!-- Watches for a newer deploy and offers a reload. This screen may be open
          all day, and the service worker only applies a new build on the next
          open. Keep data-build in step with build.json — npm test checks it. -->
-    <script src="/build-check.js" data-build="2026-12-23.1"></script>
+    <script src="/build-check.js" data-build="2026-12-25.1"></script>
     <!-- The app's own way of saying something. alert() blocks the event loop, which
          on a till means it stops receiving orders while it is up. See dialogs.js. -->
     <script src="/dialogs.js"></script>
@@ -1866,7 +1866,15 @@
             }, window.ilaRefused("pos/activeTables"));
             db.ref('pos/cashDrawer').on('value', snap => { window.cashDrawer = parseFloat(snap.val()) || 0; updateDashboards(); }, window.ilaRefused("pos/cashDrawer"));
             db.ref('pos/upiTotal').on('value', snap => { window.upiTotal = parseFloat(snap.val()) || 0; updateDashboards(); }, window.ilaRefused("pos/upiTotal"));
-            db.ref('upiReview').on('value', snap => { window.upiReviewMap = snap.val() || {}; renderLedger(); }, window.ilaRefused("upiReview"));
+            // The reconciler waits for this one (see upiVoided), and is woken by it: voiding one of
+            // two sales of the same amount is what tells it whose the one bank credit is.
+            window._reviewKnown = false;
+            db.ref('upiReview').on('value', snap => {
+                window.upiReviewMap = snap.val() || {};
+                window._reviewKnown = true;
+                renderLedger();
+                try { reconcileLedgerVerification(); } catch(e){}
+            }, err => { window._reviewKnown = true; window.ilaRefused("upiReview")(err); });
             db.ref('pos/lastSplitHeads').on('value', s => { window.lastSplitHeads = parseInt(s.val()) || 0; }, window.ilaRefused("pos/lastSplitHeads"));
             db.ref('pos/tips/lastHeads').on('value', s => { window.lastTipHeads = parseInt(s.val()) || 0; renderTipPool(); }, window.ilaRefused("pos/tips/lastHeads"));
             startTipFeed();
@@ -1893,7 +1901,10 @@
             });
             db.ref('pos/bills').on('value', snap => {
                 const data = snap.val() || {};
-                window.pastBills = Object.values(data).sort((a, b) => (b.id || 0) - (a.id || 0));
+                // Only what is a bill. One voided from the owner's screen in the moment the day is
+                // being closed lands on a list that has just been cleared: the word "voided", and
+                // no bill under it.
+                window.pastBills = Object.values(data).filter(b => b && b.id).sort((a, b) => b.id - a.id);
                 calculateDailyCups();
             }, window.ilaRefused("pos/bills"));
 
@@ -2885,6 +2896,30 @@
             return toast;
         }
 
+        // WHAT A BILL WAS PAID WITH, KEPT ON THE BILL.
+        //
+        // The record in orders/history had one method on it: the last payment's. A table that
+        // paid ₹240 by UPI and ₹180 in cash went down as cash, so voiding it took ₹420 out of
+        // the drawer, and nothing on it said which of the café's accounts the UPI had gone to
+        // or which line in the payment list had been its.
+        //
+        // So each payment goes on it as it was booked: the bill's part (a tip on top is not
+        // the bill's), which way it came, the account, and when — an account's total is kept
+        // by the month. voidBill in admin.html takes back exactly this.
+        function billPays(tableData){
+            const t = tableData || {}, pays = t._pays || {}, how = t._how || {}, via = t._via || {}, last = t._lastPay || {};
+            const out = {};
+            for (const id in pays){
+                const amt = parseFloat(pays[id]) || 0;
+                if (!(amt > 0)) continue;
+                // No _how: paid on a till that had not been reloaded since this was added.
+                const upi = how[id] ? how[id] === 'UPI' : !!(via[id] || last.payId === id);
+                out[id] = { amt: amt, how: upi ? 'UPI' : 'Cash', at: parseInt(String(id).split('-')[1]) || Date.now() };
+                if (via[id]) out[id].via = via[id];
+            }
+            return Object.keys(out).length ? out : null;
+        }
+
         function archivePOSTable(tableID, tableData, method, phone) {
             // The number typed on the bill, if one was. It used to be read by one function —
             // the WhatsApp bill — and thrown away when that function went, which would have
@@ -2925,7 +2960,8 @@
                 orderType: tableID === 'Takeaway' ? 'Takeaway' : 'Dine-in',
                 tableOrAddress: tableID === 'Takeaway' ? 'Takeaway' : 'Table ' + tableID,
                 notes: tableData.notes || "",
-                payment: { method: method, total: tableData.total, verified: !!(tableData._lastPay), ref: (tableData._lastPay && tableData._lastPay.ref) || null, payer: (tableData._lastPay && tableData._lastPay.payer) || null, upi: vpas.length ? vpas : null },
+                payment: { method: method, total: tableData.total, verified: !!(tableData._lastPay), ref: (tableData._lastPay && tableData._lastPay.ref) || null, payer: (tableData._lastPay && tableData._lastPay.payer) || null, upi: vpas.length ? vpas : null,
+                           pays: billPays(tableData) },
                 items: tableData.items
             };
             db.ref('orders/history/' + billKey).set(archivePacket);
@@ -3445,6 +3481,12 @@
                 }
             } catch(e){}
 
+            // The one payment on it, as it was booked: bookWebPayment's, if the credit had landed,
+            // or the line written above. See billPays.
+            const booked = (order.payment && order.payment.ref) ? order.payment : {};
+            const webPays = {};
+            webPays['web_' + (order.trackId || id)] = { amt: parseFloat(booked.amount) || parseFloat(order.total) || 0,
+                                                        how: 'UPI', via: webVPAs[0] || null, at: booked.at || Date.now() };
             const archivePacket = {
                 timestamp: new Date().toLocaleString('en-GB', { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit'}),
                 source: "Web App",
@@ -3452,7 +3494,8 @@
                 tableOrAddress: order.tableOrAddress,
                 notes: order.notes || "",
                 phone: order.phone || null,
-                payment: { method: "UPI", total: order.total, verified: !!(order.payment && order.payment.ref), ref: (order.payment && order.payment.ref) || null, upi: webVPAs.length ? webVPAs : null },
+                payment: { method: "UPI", total: order.total, verified: !!(order.payment && order.payment.ref), ref: (order.payment && order.payment.ref) || null, upi: webVPAs.length ? webVPAs : null,
+                           pays: webPays },
                 items: order.items
             };
             db.ref('orders/history/' + billKey).set(archivePacket);
@@ -3704,7 +3747,7 @@
             
             let coffeeKeys = Object.keys(window.coffeeItemsMap).sort((a,b) => b.length - a.length);
 
-            // A bill never changes once archived, so its cup count is computed once and reused.
+            // What is on a bill never changes once archived, so its cup count is computed once and reused.
             // Same arithmetic, same total — just not recomputed for every earlier bill each time
             // a new one lands. The cache is versioned on the coffee map so a menu edit rebuilds it.
             const mapVer = coffeeKeys.join('|');
@@ -3712,6 +3755,7 @@
             const cache = window._cupCache || (window._cupCache = {});
 
             window.pastBills.forEach(bill => {
+                if (bill.voided) return;        // asked first: its cups may be in the cache already
                 if(bill.id >= startOfTodayMs && bill.items) {
                     if (cache[bill.id] != null){ cupTotal += cache[bill.id]; return; }
                     let billCups = 0;
@@ -4867,10 +4911,13 @@
                     if (it.qty <= 0) delete cur.items[realItemName];
 
                     cleared = null; emptied = false;
-                    if (Object.keys(cur.items).length === 0){ emptied = true; return null; }
+                    const paid = parseFloat(cur.paid) || 0, left = Object.keys(cur.items).length;
+                    if (!left && !(paid > 0)){ emptied = true; return null; }
 
-                    const paid = parseFloat(cur.paid) || 0;
-                    if (paid > 0 && paid >= cur.total - LINE_EPS){
+                    // Nothing left on it, and money already taken for it: still a bill. The table
+                    // used to go without one, and the payment stayed in the day's total and its
+                    // account's with nothing on any screen that could be voided to take it out.
+                    if (paid > 0 && (!left || paid >= cur.total - LINE_EPS)){
                         cleared = JSON.parse(JSON.stringify(cur));
                         return null;                       // the void settled the rest of the bill
                     }
@@ -4880,6 +4927,10 @@
                     if (!committed) return;                     // the line was already gone
                     if (cleared) archivePOSTable(tableID, cleared, "Partial/Cleared");
                     if (cleared || emptied) closeModal('checkout-modal');
+                    if (cleared && !Object.keys(cleared.items || {}).length){
+                        ilaTell('\u20b9' + Math.round(parseFloat(cleared.paid) || 0) + ' was already paid on this bill',
+                            'Everything is off it now, but that payment still counts in today\u2019s total. If the customer is getting it back, the owner can take it out under Void a Bill on the admin page.');
+                    }
                 });
             }
         };
@@ -5214,6 +5265,8 @@
                 if (lastPay) cur._lastPay = lastPay;
                 if (!cur._pays) cur._pays = {};
                 cur._pays[payId] = amt;                        // this payment is on this table: see above
+                if (!cur._how) cur._how = {};
+                cur._how[payId] = method === 'UPI' ? 'UPI' : 'Cash';   // ...and which way it came: see billPays
                 // ...and, for UPI, which of the café's accounts it went to. A bill is closed by
                 // whichever till takes its LAST payment, and that till may never have seen the
                 // QR for the first one — so the account travels with the bill, and the close
@@ -6087,6 +6140,16 @@
                 }, () => { window._carryUnverified = {}; window._carryKnown = true; });   // same gate as the ledger; a refusal is still an answer
             } catch(e){}
         }
+        // A VOIDED SALE CLAIMS NOTHING.
+        //
+        // Voiding a bill marks its payments in upiReview (voidBill, admin.html). The line stays
+        // in the cash-up — the money may well have come in — but it is not waiting for the bank
+        // any more: left in, a ₹120 sale voided at noon took the credit of the ₹120 sale that
+        // stood, or made two of one and stopped either from verifying.
+        function upiVoided(payId){
+            const rv = payId ? (window.upiReviewMap || {})[payId] : null;
+            return !!(rv && rv.void);
+        }
         function reconcileLedgerVerification(){
             const ledger = window.salesLedgerMap || {};
             const credits = window._reconCredits || {};
@@ -6094,6 +6157,8 @@
             // Nothing may be verified against a credit until it is known which credits are
             // already spent. An empty carry map that has not been read is not an empty one.
             if (!window._carryKnown) return;
+            // ...nor until it is known which of these sales were voided. Same reason.
+            if (window._reviewKnown === false) return;
             const now = serverNow();
             // TWO SEPARATE THINGS. Conflating them is what stopped the last bills of a session
             // from ever verifying: the POS is closed when the email lands, so nothing runs until
@@ -6116,6 +6181,7 @@
             for (const k in ledger){
                 const e = ledger[k];
                 if (!e || e.type !== 'upi_income' || e.state !== 'unverified') continue;
+                if (upiVoided(e.payId)) continue;
                 if (e.ts && e.ts < now - ENTRY_AGE) continue;
                 pending.push({ key: k, e: e, ts: e.ts || 0, src: 'ledger', win: PROXIMITY, links: e.linkAmounts || null });
             }
@@ -6133,7 +6199,7 @@
                 // and bank then finds exactly one candidate — that same credit — the counts line
                 // up at one and one, and one bank credit verifies two different sales.
                 if (c.ref) usedRefs.add(String(c.ref));
-                if (c.state === 'verified') continue;
+                if (c.state === 'verified' || upiVoided(pid)) continue;
                 if (c.ts && c.ts < now - CARRY_AGE) continue;
                 pending.push({ key: pid, ts: c.ts || 0, src: 'carry', win: PROXIMITY, links: c.linkAmounts || null,
                                e: { type: 'upi_income', state: 'unverified', amount: c.amount, bankTag: c.bankTag || null } });
@@ -6278,7 +6344,11 @@
                     // Ignore never shows a ✓ in the POS — an ignored-but-unverified payment keeps
                     // its ⏳ here on purpose, so the counter never learns that settling without
                     // proof gets quietly cleared.
-                    if (entry.state === 'verified' || adminVerified) {
+                    if (rv && rv.void) {
+                        // Its own VOID line is on this list too, so there is nothing here to keep
+                        // from the counter — and ✓ or ⏳ would say it still counts.
+                        tick = '<span title="This bill was voided" style="color:#ff9e9e; font-weight:bold; margin-left:6px;">voided</span>';
+                    } else if (entry.state === 'verified' || adminVerified) {
                         tick = '<span title="Verified" style="color:#7CFC9A; font-weight:bold; margin-left:6px;">✓</span>';
                     } else if (entry.state === 'unverified' && !adminIgnored) {
                         tick = '<span title="Not yet verified by a bank credit" style="color:#ffd54f; margin-left:6px;">⏳</span>';
@@ -6437,6 +6507,7 @@
         }
         window.openGstInvoice = async function(){
             const bill = (window.pastBills || []).find(b => b.id === window.currentPastBillID); if (!bill) return;
+            if (bill.voided) return billIsVoid(bill, 'A voided bill is not given a GST invoice. If it had one already, that is cancelled.');
             window.gstForBill = {
                 key: bill.key || ('pos-' + bill.id),      // a bill from before keys were kept
                 label: bill.table, source: String(bill.table || '').indexOf('Web:') === 0 ? 'web' : 'pos',
@@ -6499,11 +6570,17 @@
             window.location.href = 'https://wa.me/91' + String(phone).slice(-10) + '?text=' + encodeURIComponent(text);
         };
 
+        // A voided bill stays in the list, because it happened, and says so everywhere it is
+        // shown. It is not a sale any more: no receipt and no invoice goes out for it.
+        function voidedNote(bill){
+            return 'Voided' + (bill.voidBy ? ' by ' + bill.voidBy : '') + (bill.voidReason ? ' \u2014 ' + bill.voidReason : '');
+        }
+        function billIsVoid(bill, what){ ilaTell('This bill was voided', voidedNote(bill) + '.\n\n' + what); }
         window.openPastBills = function() {
             const list = document.getElementById('past-bills-list');
             let rows = "";
             if (window.pastBills.length === 0) { rows = "<p>No logs.</p>"; } 
-            else { window.pastBills.forEach(bill => { rows += `<div class="active-bill-item" style="border:none;" onclick="window.viewPastBill(${bill.id})"><div><span style="font-weight: bold;">${escapeHTML(bill.table)}</span><span class="ledger-meta">${bill.date}</span></div><span>₹${bill.total}</span></div>`; }); }
+            else { window.pastBills.forEach(bill => { rows += `<div class="active-bill-item" style="border:none;" onclick="window.viewPastBill(${bill.id})"><div><span style="font-weight: bold;">${escapeHTML(bill.table)}</span>${bill.voided ? '<span style="color:#ff9e9e; font-weight:bold; margin-left:8px;">VOIDED</span>' : ''}<span class="ledger-meta">${bill.date}</span></div><span${bill.voided ? ' style="text-decoration:line-through;"' : ''}>₹${bill.total}</span></div>`; }); }
             list.innerHTML = rows;
             openModal('past-bills-modal');
         };
@@ -6513,6 +6590,7 @@
             document.getElementById('past-bill-title').innerText = bill.table;
             document.getElementById('past-bill-date').innerText = bill.date;
             let receiptHTML = ""; 
+            if (bill.voided) receiptHTML += `<div style="color:#ff9e9e; font-weight:bold; margin-bottom:10px;">${escapeHTML(voidedNote(bill))}</div>`;
             if (bill.notes) receiptHTML += `<div style="font-size: 0.8rem;  margin-bottom: 10px; font-style: italic;">Notes: ${escapeHTML(bill.notes)}</div>`;
             for (let item in bill.items) { receiptHTML += `<div class="bill-receipt-row"><span>${bill.items[item].qty}x ${escapeHTML(item)}</span><span>₹${bill.items[item].qty * bill.items[item].price}</span></div>`; }
             receiptHTML += `<div class="bill-grand-total">Total: ₹${bill.total}</div>`;
@@ -6526,6 +6604,7 @@
         window.sendPastBillWhatsApp = function() {
             const phone = document.getElementById('past-bill-phone').value.trim(); if (phone.length < 10) return;
             const bill = window.pastBills.find(b => b.id === window.currentPastBillID); let billStr = `ILA\n\n`;
+            if (bill.voided) return billIsVoid(bill, 'No receipt was sent: it would tell the customer they had paid.');
             for (let item in bill.items) { billStr += `${bill.items[item].qty}x ${item} - ₹${bill.items[item].qty * bill.items[item].price}\n`; }
             billStr += `\nPaid: ₹${bill.total}`; window.location.href = `https://wa.me/91${phone}?text=${encodeURIComponent(billStr)}`;
         };
@@ -6901,7 +6980,8 @@
                 // Counted before the reset, not after it. pos/bills and pos/ledgerEntries have
                 // live listeners behind them, so the moment the reset lands both of these arrays
                 // are emptied — and the notification the owner gets would read 0 bills, no expenses.
-                var _eodBills = Array.isArray(window.pastBills) ? window.pastBills.length : 0;
+                // The bills that stand: a voided one is archived with the rest, marked, and not counted.
+                var _eodBills = Array.isArray(window.pastBills) ? window.pastBills.filter(b => !b.voided).length : 0;
                 var _eodExp = 0; (window.salesLedger || []).forEach(function(e){ if (e.type !== 'cash_income' && e.type !== 'upi_income' && !REVERSALS[e.type]) _eodExp += Math.abs(parseFloat(e.amount) || 0); });
 
                 // Archive, carry-forward and reset all used to be fire-and-forget: the reset
@@ -6946,7 +7026,7 @@
                 try {
                     db.ref('pos/eodSummary/' + archiveKey).set({
                         cash: safeCash, upi: safeUPI,
-                        bills: Array.isArray(window.pastBills) ? window.pastBills.length : 0,
+                        bills: _eodBills,
                         closedBy: staffName, closedAt: firebase.database.ServerValue.TIMESTAMP
                     });
                 } catch(e){}
@@ -7074,6 +7154,10 @@
                 dst.total = r2(num(dst.total) + srcTotal);
                 dst.paid  = r2(num(dst.paid)  + num(src.paid));
                 if (src.notes) dst.notes = dst.notes ? dst.notes + " | " + src.notes : src.notes;
+                // The payments come with the money. Only `paid` used to: the merged bill knew
+                // ₹120 had been taken and not by whom, so it could not be told an account had been
+                // paid, and voiding it took that ₹120 back from the wrong place. See billPays.
+                ['_pays', '_how', '_via'].forEach(k => { if (src[k]) dst[k] = Object.assign({}, src[k], dst[k]); });
                 // Two bills split different ways cannot be one split, so the destination's
                 // own headcount wins and the source's is only used if it had none.
                 if (!dst.shares && src.shares) dst.shares = src.shares;

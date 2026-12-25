@@ -100,6 +100,13 @@ async function accessToken(sa) {
         lines.push('       (an admin opening analytics rebuilds these — it is not data loss)');
       }
     }
+    // A day also says how many of its bills were voided. One stored before voided bills were
+    // left out does not, and one that has had a bill voided since has lost the number on
+    // purpose (voidBill, admin.html). Said and not failed: neither is a fault, and All time
+    // adds the day up again when it is next opened.
+    if (!(d && d.type && typeof d.type.Voided === 'number')) {
+      lines.push('       (' + newest + ' is added up again, without its voided bills, when All time is next opened)');
+    }
   }
 
   // ---- the cash-up index, and whether it covers the archive it indexes

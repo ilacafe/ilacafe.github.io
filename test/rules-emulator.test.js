@@ -25,7 +25,8 @@
 //
 // Not part of `npm test` — it needs Java and the emulator. `npm run test:rules`.
 
-const { derivePaths, deriveWorkerPaths, APPS, suite } = require('./helpers');
+const { derivePaths, deriveWorkerPaths, APPS, suite,
+        readPage, extractFunction, extractAssignedFunction, buildModule } = require('./helpers');
 
 const BASE = process.env.RULES_EMULATOR_URL || 'http://127.0.0.1:9010';
 const NS = process.env.RULES_EMULATOR_NS || 'demo-ila-default-rtdb';
@@ -84,6 +85,10 @@ async function call(method, path, who, body) {
 }
 const canRead = async (path, who) => (await call('GET', path, who)) === 200;
 const canWrite = async (path, who, body) => (await call('PUT', path, who, body === undefined ? { probe: 1 } : body)) === 200;
+const peek = async (path) => {
+  const r = await fetch(BASE + '/' + path + '.json?ns=' + NS, { headers: { Authorization: 'Bearer owner' } });
+  return r.json();
+};
 
 async function seed() {
   await call('PUT', '', OWNER, null);                    // a clean database for every run
@@ -125,7 +130,7 @@ const SAMPLES = {
   'orders/daily/$key': {
     rev: 21400, orders: 63,
     pay: { Cash: 8200, UPI: 13200 },
-    type: { 'Dine-in': 40, Takeaway: 18, Delivery: 5 },
+    type: { 'Dine-in': 40, Takeaway: 18, Delivery: 5, Voided: 2 },
     hour: { 9: 4, 13: 20, 19: 22 },
     item: { Latte: { q: 31, r: 4650 }, Toastie: { q: 12, r: 2160 } }
   },
@@ -213,6 +218,12 @@ const TOGETHER = {};
   TOGETHER['gst/invoices/$key/$key/' + f] = cancel('invoice');
   TOGETHER['gst/public/$key/' + f] = cancel('public');
 });
+// Voiding a bill takes this number away from its day's stored total, which is what says the
+// day has to be added up again. It is only ever removed, and from a day that is there.
+TOGETHER['orders/daily/$key/type/Voided'] = async (role) => {
+  await call('PUT', 'orders/daily/probeDay', OWNER, SAMPLES['orders/daily/$key']);
+  return canWrite('orders/daily/probeDay/type/Voided', role, null);
+};
 
 (async () => {
   const { check, note, done } = suite('Database rules — run in the emulator');
@@ -851,11 +862,6 @@ const TOGETHER = {};
           !(await canWrite('orders/pendingWeb/staffside/manualPaid', 'cashier', { by: '', at: Date.now() })) &&
           !(await canWrite('orders/pendingWeb/staffside/manualPaid', 'cashier', true)));
 
-    const peek = async (path) => {
-      const r = await fetch(BASE + '/' + path + '.json?ns=' + NS, { headers: { Authorization: 'Bearer owner' } });
-      return r.json();
-    };
-
     // ACCEPTING A WEB ORDER LEANS ON THIS ONE. The till holds the order in a transaction
     // under orders/active before it does anything with it, and a transaction needs to READ
     // the node as well as write it. The coverage above cannot tell: it files the hold as a
@@ -1041,6 +1047,73 @@ const TOGETHER = {};
     check('only the owner changes the settings',
           await canWrite('gst/settings/mode', 'admin', 'accounts') && !(await canWrite('gst/settings/mode', 'cashier', 'all')));
     note('the counter is the whole of the numbering: these are the ways round it, each refused');
+  }
+
+  // ------------------------------------------ a void: a dozen places, one write
+  //
+  // A database refuses a write whole. voidBill takes a bill out of everywhere it was
+  // counted in one update, so ONE path in it that the owner may not write means no bill
+  // can be voided at all — and a tightened rule for orders/daily would be how.
+  //
+  // So the update is not written out again here. This is the page's own function, lifted
+  // from admin.html and run against this database as the owner, its reads included.
+  {
+    const T = Date.now() - 86400000, KEY = T + '-b1', PAY = 'pay-' + (T - 9000) + '-a', SEQ = 'gst/invoices/2026-27/1';
+    const day = new Date(T), DAY = day.getFullYear() + '-' + String(day.getMonth() + 1).padStart(2, '0') + '-' + String(day.getDate()).padStart(2, '0');
+    const ACCOUNT = 'upiRouting/totals/' + DAY.slice(0, 7) + '/ila@hdfcbank';
+    const bill = { tableOrAddress: 'Table 2', items: { Latte: { qty: 1, price: 450 } },
+      payment: { total: 450, method: 'Cash', verified: true, pays: {
+        [PAY]: { amt: 300, how: 'UPI', via: 'ila@hdfcbank', at: T - 9000 },
+        ['pay-' + T + '-b']: { amt: 150, how: 'Cash', at: T } } } };
+    const cafe = async () => {
+      await seed();
+      await patchRoot('cashier', gstIssueBody('2026-27', 1, 'voidTokenAAAAAAAAAAA', KEY));
+      await call('PATCH', '', OWNER, {
+        ['orders/history/' + KEY]: bill, 'pos/bills/x1': { id: T, key: KEY, total: 450, method: 'UPI + Cash' },
+        'pos/upiTotal': 1000, 'pos/cashDrawer': 1000, [ACCOUNT]: 5000,
+        ['pos/unverified/' + PAY]: { amount: 300, reason: 'Table 2 (UPI)', ts: T - 9000, state: 'unverified' },
+        ['orders/daily/' + DAY]: { rev: 450, orders: 1, type: { 'Dine-in': 1, Voided: 0 } }
+      });
+    };
+    let sent = null;
+    const voidAs = async (role) => {
+      const said = [];
+      const db = { ref: (p) => ({
+        once: async () => {
+          const res = await fetch(BASE + '/' + (p || '') + '.json?ns=' + NS + '&auth=' + WHO[role]);
+          if (res.status !== 200) throw new Error('permission_denied at /' + p);
+          const v = await res.json();
+          return { val: () => v };
+        },
+        update: async (v) => { sent = v; if (!(await patchRoot(role, v))) throw new Error('permission_denied'); },
+        push: () => ({ key: 'probe' + (++gstProbe) })
+      }) };
+      const admin = readPage('admin.html');
+      const { voidBill } = buildModule(
+        ['upiKey', 'uvClassify', 'paidBy', 'billWorth', 'localDay', 'voidPays', 'takeBillOut'].map(n => extractFunction(admin, n)).concat(extractAssignedFunction(admin, 'voidBill')),
+        { db, voidBillsCache: { [KEY]: JSON.parse(JSON.stringify(bill)) }, window: { currentAdmin: { name: 'Ila' }, _voiding: {} },
+          firebase: { database: { ServerValue: { TIMESTAMP: TS, increment: (n) => ({ '.sv': { increment: n } }) } } },
+          uvLedger: {}, uvReview: {}, uvCarry: { [PAY]: { state: 'unverified' } }, upiCfg: {}, gstRegMonth: null, gstLoadRegister: () => {},
+          ilaAsk: async () => true, ilaAskText: async () => 'wrong table', ilaTell: async (t, d) => { said.push(t + ' — ' + d); }, ilaToast: (t) => { said.push(t); },
+          loadVoidBills: () => {}, ilaPushBody: async () => null, ALERT_WORKER_URL: '' }, ['voidBill']);
+      await voidBill(KEY);
+      return said.join(' / ');
+    };
+
+    await cafe();
+    const said = await voidAs('admin');
+    const now = {};
+    for (const p of ['orders/history/' + KEY + '/voided', 'pos/upiTotal', 'pos/cashDrawer', ACCOUNT, 'upiReview/' + PAY + '/void', 'pos/unverified/' + PAY,
+                     'pos/bills/x1/voided', SEQ + '/status', 'gst/public/voidTokenAAAAAAAAAAA/status', 'orders/daily/' + DAY + '/type/Voided', 'orders/daily/' + DAY + '/rev']) now[p] = await peek(p);
+    check('the owner can void a bill out of everything it is in', !said &&
+          JSON.stringify(Object.values(now)) === JSON.stringify([true, 700, 850, 4700, true, null, true, 'cancelled', 'cancelled', null, 450]),
+          said + ' ' + JSON.stringify(now));
+    check('with its line in the void log', Object.values((await peek('security/voids')) || {}).some(v => v.bill === KEY));
+    note(Object.keys(sent || {}).length + ' paths in one write, made by the page’s own function');
+
+    await cafe();
+    const till = await call('PATCH', '', 'cashier', sent);
+    check('the till cannot make that same write', till !== 200 && (await peek('pos/upiTotal')) === 1000 && !(await peek('orders/history/' + KEY + '/voided')), 'status ' + till);
   }
 
   // ------------------------------------------ the requests the deploy probe makes

@@ -18,7 +18,7 @@
 //   several hours within a day, so the hour histogram can disagree;
 //   items with option suffixes, so base-name collapsing can disagree;
 //   more than one payment method and order type;
-//   a day with no orders at all;
+//   a day with no orders at all, and one whose only bill was voided;
 //   an order carrying a name that is in no category, so catOf's fallback is exercised.
 
 const { readPage, extractFunction, buildModule, suite } = require('./helpers');
@@ -78,8 +78,17 @@ put(at(1, 8, 45),  { payment:{ total: 360 }, orderType:'Dine-in',
 put(at(1, 20, 30), { payment:{ total: 180, method:'Card' }, orderType:'Takeaway',
                      items:{ 'Toastie': { qty:1, price:180 } }, timestamp:'x', tableOrAddress:'T5', notes:'' });
 
+// ...and two bills that were voided, one on a day with others and one the whole of its
+// day. They are in the history like any other, marked, and belong in no figure from
+// either path. The two would agree about counting them just as readily, so the totals
+// below are written out.
+put(at(3, 13, 0),  { payment:{ total: 9000, method:'UPI' }, orderType:'Dine-in', voided: true,
+                     items:{ 'Pizza Margherita': { qty:20, price:450 } }, timestamp:'x', tableOrAddress:'T6', notes:'' });
+put(at(2, 14, 0),  { payment:{ total: 700, method:'Cash' }, orderType:'Delivery/Web', voided: true,
+                     items:{ 'Mystery Special': { qty:1, price:700 } }, timestamp:'x', tableOrAddress:'T7', notes:'' });
+
 check('the fixture spans several days with a gap in the middle',
-      new Set(Object.keys(ORDERS).map(k => dayKeyOf(parseInt(k)))).size === 3,
+      new Set(Object.keys(ORDERS).map(k => dayKeyOf(parseInt(k)))).size === 4,
       [...new Set(Object.keys(ORDERS).map(k => dayKeyOf(parseInt(k))))].join(', '));
 note('a day with no orders is the one that catches a fold that assumes every day is present');
 
@@ -108,7 +117,12 @@ const same = (name, a, b) => check(name, JSON.stringify(a) === JSON.stringify(b)
 
 check('the raw path found the orders at all', raw.orders === 6 && raw.rev === 2170,
       raw.orders + ' orders, ' + raw.rev + ' revenue');
-note('without this the comparison could pass on two empty results');
+note('without this the comparison could pass on two empty results — or on two that count a voided bill');
+{
+  const before = api.aggregate(ORDERS, Object.assign({}, ctx, { start: at(2, 0, 0), prevStart: at(5, 0, 0), prevEnd: at(2, 0, 0) }));
+  check('nor is a voided bill in the days a range is compared with', before.prevRev === 1480 && before.prevOrders === 3 && before.prevItems === 7,
+        before.prevOrders + ' orders, ' + before.prevRev + ' revenue, ' + before.prevItems + ' items');
+}
 
 same('revenue', raw.rev, folded.rev);
 same('order count', raw.orders, folded.orders);
@@ -132,6 +146,9 @@ note('itemAgg carries the category too, so a mis-derived one fails here rather t
         Object.keys(day).join(', '));
   note('which is why the transactions table keeps its own raw fetch — a rollup cannot');
   note('answer "find the order with this note in it"');
+  const none = rollups[dayKeyOf(at(2, 14, 0))];
+  check('a day whose only bill was voided sold nothing, and is stored saying why',
+        none.orders === 0 && none.rev === 0 && none.type.Voided === 1 && !Object.keys(none.item).length, JSON.stringify(none));
 }
 
 // ---------------------------------------------------------------- the edge that would lie

@@ -806,7 +806,7 @@
     <!-- Not deferred, and not async: build-check.js reads document.currentScript to
          find its own data-build, and that is null for both. It would run and never
          fire. build-freshness.test.js holds this for every stamped page. -->
-    <script src="/build-check.js" data-build="2026-12-23.1"></script>
+    <script src="/build-check.js" data-build="2026-12-25.1"></script>
     <!-- The app's own way of saying something. alert() blocks the event loop, which
          on a till means it stops receiving orders while it is up. See dialogs.js. -->
     <script src="/dialogs.js"></script>
@@ -1037,7 +1037,13 @@
             db.ref('menu').on('value', s => { buildCatMap(s.val()||{}); scheduleRender(); }, window.ilaRefused("menu"));
             // Voids are rare — a few a week — so 2000 is years of them, and it stops
             // this being the next node that grows without limit.
-            db.ref('security/voids').limitToLast(SECURITY_CAP).on('value', s => { VOIDS = s.val()||{}; scheduleRender(); }, window.ilaRefused("security/voids"));
+            let voidsHeard = null;
+            db.ref('security/voids').limitToLast(SECURITY_CAP).on('value', s => {
+                VOIDS = s.val()||{};
+                if (voidsHeard) billsVoidedSince(voidsHeard);
+                voidsHeard = VOIDS;
+                scheduleRender();
+            }, window.ilaRefused("security/voids"));
             // Bounded like the voids beside it: append-only, and a café that ran for
             // years would otherwise pull every walkout it ever had into a phone.
             db.ref('security/unpaid').limitToLast(SECURITY_CAP).on('value', s => { UNPAID = s.val()||{}; scheduleRender(); }, window.ilaRefused("security/unpaid"));
@@ -1176,13 +1182,19 @@
         // shape the record is, is a second thing that can disagree with the record.
         //
         // A day that sold nothing has no items to be missing one, so it is current.
+        //
+        // How many of the day's bills were VOIDED is the other thing asked. A rollup from
+        // before voided bills were left out does not say, and may be counting some: it is
+        // added up again. And voiding a bill from a closed day takes the number away
+        // (voidBill, admin.html), which is how that day comes to be added up again too.
         function rollupIsCurrent(r){
-            if(!r) return false;
+            if(!r || !r.type || typeof r.type.Voided !== 'number') return false;
             for(const b in (r.item||{})) return typeof r.item[b].o === 'number';
             return true;
         }
 
-        async function ensureRollups(){
+        // redoFrom: add up every day from this moment on whatever the stored copies say.
+        async function ensureRollups(redoFrom){
             const snap = await db.ref('orders/daily').once('value');
             ROLLUPS = snap.val() || {};
             const today = startOfToday();
@@ -1193,8 +1205,9 @@
             // at the earliest one instead. Days in between that are already current
             // are simply recomputed to the same numbers.
             const stale = keys.filter(k => !rollupIsCurrent(ROLLUPS[k]));
-            const from = stale.length ? dayStartMs(stale[0])
+            let from = stale.length ? dayStartMs(stale[0])
                        : (newest == null ? 0 : newest + 86400000);
+            if (redoFrom < from) from = redoFrom;
             if (from >= today) return;                       // nothing closed since last time
             const q = from > 0
                 ? db.ref('orders/history').orderByKey().startAt(String(from))
@@ -1213,6 +1226,31 @@
                 updates['orders/daily/' + dk] = r;
             }
             if (Object.keys(updates).length) await db.ref().update(updates);
+        }
+
+        // A BILL VOIDED WHILE "ALL TIME" IS ON SCREEN
+        //
+        // Every other range listens to its orders and hears of it that way. All time listens
+        // to today's: its closed days were read once, and so were the rows of its table. The
+        // void log is live, and a voided bill's entry in it names the bill, so that is what
+        // says which day to add up again and which row to drop.
+        //
+        // The day is redone even if its stored copy looks current. A screen that was half way
+        // through storing it when the void landed writes it back whole, with the bill in it.
+        // One at a time, so the older answer cannot land last.
+        let rollupsBusy = Promise.resolve();
+        function billsVoidedSince(before){
+            if (!txnWindowed) return;
+            let from = Infinity;
+            for (const k in VOIDS){
+                const bill = !before[k] && VOIDS[k] && VOIDS[k].bill;
+                if (!bill) continue;
+                if (TXNWIN[bill]) TXNWIN[bill].voided = true;
+                from = Math.min(from, startOfDay(new Date(parseInt(bill))));
+            }
+            if (!(from < startOfToday())) return;        // today is live
+            rollupsBusy = rollupsBusy.catch(() => {}).then(() => ensureRollups(from));
+            rollupsBusy.then(scheduleRender).catch(fallBackToWholeHistory);
         }
 
         // WHEN THE ROLLUPS CANNOT BE READ, READ THE ORDERS INSTEAD
@@ -1260,7 +1298,8 @@
             // the transactions table, which a rollup cannot answer for.
             if (start === 0){
                 txnWindowed = true;
-                ensureRollups().then(scheduleRender).catch(fallBackToWholeHistory);
+                rollupsBusy = ensureRollups();
+                rollupsBusy.then(scheduleRender).catch(fallBackToWholeHistory);
                 // today only — the part no rollup covers
                 historyQuery = db.ref('orders/history').orderByKey().startAt(String(startOfToday()));
                 historyQuery.on('value', s => { DATA = s.val()||{}; scheduleRender(); }, window.ilaRefused("orders/history"));
@@ -1340,7 +1379,10 @@
 
             for(const id in data){
                 const o = data[id]; const ts = parseInt(id);
-                if(isNaN(ts)) continue;
+                // A voided bill is not a sale. It stays in orders/history, flagged, and is in the
+                // void log below; it is in no figure on this page. Every loop over orders here
+                // asks, and rollupDay asks the same, or All time would disagree with 30 Days.
+                if(isNaN(ts) || o.voided) continue;
                 const amt = (o.payment && o.payment.total!=null) ? (Number(o.payment.total)||0) : 0;
                 if(prevStart!=null && ts>=prevStart && ts<prevEnd){
                     out.prevRev+=amt; out.prevOrders++;
@@ -1395,12 +1437,16 @@
         const startOfToday = () => { const d = new Date(); d.setHours(0,0,0,0); return d.getTime(); };
 
         function rollupDay(orders){
+            // Voided is a count and never a kind of order: foldDailyInto adds up only the kinds
+            // it knows. It sits among them because the database rules let a day hold a number
+            // under any name there, and refuse it anywhere else in the record.
             const r = { rev:0, orders:0, pay:{},
-                        type:{'Dine-in':0,'Takeaway':0,'Delivery':0},
+                        type:{'Dine-in':0,'Takeaway':0,'Delivery':0,'Voided':0},
                         hour:new Array(24).fill(0), item:{} };
             for(const id in orders){
                 const o = orders[id]; const ts = parseInt(id);
                 if(isNaN(ts)) continue;
+                if(o.voided){ r.type['Voided']++; continue; }
                 const amt = (o.payment && o.payment.total!=null) ? (Number(o.payment.total)||0) : 0;
                 r.rev += amt; r.orders++;
                 const method = (o.payment && o.payment.method) ? String(o.payment.method) : 'Other';
@@ -1688,7 +1734,7 @@
                 q += it.q||0; rv += it.r||0; ords += it.o||0;
                 const bk = bucketKey(ts, unit); if(trend[bk]!==undefined) trend[bk] += it.q||0;
             }
-            for(const id in DATA){ const o=DATA[id]; const ts=parseInt(id); if(isNaN(ts)||ts<start||ts>=end||!o.items) continue;
+            for(const id in DATA){ const o=DATA[id]; const ts=parseInt(id); if(isNaN(ts)||ts<start||ts>=end||!o.items||o.voided) continue;
                 let hit=false;
                 for(const nm in o.items){ if(String(nm).split(" (")[0]===name){ const qq=Number(o.items[nm].qty)||0, pp=Number(o.items[nm].price)||0; q+=qq; rv+=qq*pp; hit=true; const bk=bucketKey(ts,unit); if(trend[bk]!==undefined) trend[bk]+=qq; } }
                 if(hit) ords++;
@@ -1789,7 +1835,7 @@
             // the lines back out of the same place, or this exports today and calls it
             // the range.
             const src = txnWindowed ? TXNWIN : DATA;
-            for(const id in src){ const o=src[id]; const ts=parseInt(id); if(!keep.has(ts) || !o.items) continue;
+            for(const id in src){ const o=src[id]; const ts=parseInt(id); if(!keep.has(ts) || !o.items || o.voided) continue;
                 const dt = o.timestamp || new Date(ts).toLocaleString('en-GB');
                 for(const nm in o.items){ const q=Number(o.items[nm].qty)||0, p=Number(o.items[nm].price)||0;
                     out.push([dt, o.orderType||'-', o.tableOrAddress||'-', nm, q, p, q*p, (o.payment&&o.payment.method)||'-']); }
@@ -2230,8 +2276,9 @@
         // copies of this arithmetic would eventually disagree about a day's takings.
         function summaryOf(d){
             d = d || {};
-            const bills = d.bills ? (Array.isArray(d.bills) ? d.bills.filter(Boolean).length
-                                                            : Object.keys(d.bills).length) : 0;
+            // The bills that stand: the archive keeps a voided one, marked, and the till does
+            // not count it at close either.
+            const bills = Object.values(d.bills || {}).filter(b => b && !b.voided).length;
             return { cash: Number(d.cash) || 0, upi: Number(d.upi) || 0, bills: bills,
                      closedBy: d.closedBy ? String(d.closedBy) : '',
                      closedAt: Number(d.closedAt) || 0 };
@@ -2315,8 +2362,7 @@
                 // A number now — the count written at close. The two collection shapes are
                 // still read because a café part-way through the rebuild has some of each.
                 const billCount = typeof d.bills === 'number' ? d.bills
-                                : d.bills ? (Array.isArray(d.bills) ? d.bills.filter(Boolean).length
-                                                                    : Object.keys(d.bills).length) : 0;
+                                : Object.values(d.bills || {}).filter(b => b && !b.voided).length;
                 const closedBy = d.closedBy ? escapeHTML(String(d.closedBy)) : '—';
                 let closedAt = ''; if(d.closedAt){ try { closedAt = new Date(d.closedAt).toLocaleString('en-IN'); } catch(e){} }
                 const rid = 'eodrep-' + String(k).replace(/[^0-9]/g, '');

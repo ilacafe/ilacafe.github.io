@@ -91,7 +91,7 @@ function makeRollups() {
                String(d.getDate()).padStart(2, '0');
     const o = HIST[id];
     const r = daily[dk] || (daily[dk] = { rev: 0, orders: 0, pay: {},
-      type: { 'Dine-in': 0, Takeaway: 0, Delivery: 0 }, hour: new Array(24).fill(0), item: {} });
+      type: { 'Dine-in': 0, Takeaway: 0, Delivery: 0, Voided: 0 }, hour: new Array(24).fill(0), item: {} });
     const seen = {};
     const amt = Number(o.payment.total) || 0;
     r.rev += amt; r.orders++;

@@ -511,6 +511,15 @@ to sell anything.
 So the void stays where it is, and what makes it safe is that every one is pushed to
 the owner's phone as it happens.
 
+Voiding a settled **bill** shares the name and nothing else. It is the owner's, on
+`admin.html`, and takes the bill out of everywhere settling it put it: `orders/history`,
+`pos/upiTotal`, `pos/cashDrawer`, `pos/ledgerEntries`, `pos/bills`, `pos/unverified`,
+`upiRouting/totals`, `upiReview`, `gst/invoices`, `gst/public`, `security/voids` and
+`orders/daily`. That is one update, so that it cannot half-happen, and the database takes
+an update whole or not at all: tighten any one of those against the owner and no bill can
+be voided. `npm run test:rules` runs the page's own `voidBill` as the owner for that
+reason, and checks that the till is refused the same write.
+
 ### What `staff` is still readable for
 
 `pos.html` is now the only page that reads it, for that void prompt. Restricting the
