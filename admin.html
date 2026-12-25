@@ -1644,7 +1644,7 @@
             const box = document.getElementById('addon-counts'); if (!box) return;
             const tally = {};
             for (const k in hist){
-                const o = hist[k]; if (!o || !o.items || o.voided) continue;
+                const o = hist[k]; if (!o || !o.items || o.voided || o.rejected) continue;   // not sold
                 for (const nm in o.items){
                     const it = o.items[nm]; const qty = parseInt(it.qty) || 0;
                     (it.mods || []).forEach(m => { tally[m] = (tally[m] || 0) + qty; });

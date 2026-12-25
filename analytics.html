@@ -1184,9 +1184,10 @@
         // A day that sold nothing has no items to be missing one, so it is current.
         //
         // How many of the day's bills were VOIDED is the other thing asked. A rollup from
-        // before voided bills were left out does not say, and may be counting some: it is
-        // added up again. And voiding a bill from a closed day takes the number away
-        // (voidBill, admin.html), which is how that day comes to be added up again too.
+        // before voided bills and declined orders were left out does not say, and may be
+        // counting some: it is added up again. And voiding a bill from a closed day takes the
+        // number away (voidBill, admin.html), which is how that day comes to be added up again
+        // too. An order is declined before it is kept, never after, so it has no need of one.
         function rollupIsCurrent(r){
             if(!r || !r.type || typeof r.type.Voided !== 'number') return false;
             for(const b in (r.item||{})) return typeof r.item[b].o === 'number';
@@ -1367,6 +1368,14 @@
         // second path is exact, not an approximation — and analytics-agree.test.js holds
         // both to the same fixture and refuses any difference at all, because a faster
         // page that reports different money is not a faster page.
+        //
+        // Not everything in orders/history is a sale. A bill the owner voided stays in it, and
+        // so does a website order the café declined, because both happened. A declined order
+        // that had been paid for carries the customer's money, which is owed back (Refunds Due,
+        // on the admin page), and used to be counted here as takings. Neither is in any figure
+        // on this page: every loop over orders asks isSale, and rollupDay asks the same, or All
+        // time would disagree with 30 Days.
+        function isSale(o){ return !!o && !o.voided && !o.rejected; }
         function aggregate(data, ctx){
             const { start, end, prevStart, prevEnd, unit, bucketStart } = ctx;
             const out = {
@@ -1379,10 +1388,7 @@
 
             for(const id in data){
                 const o = data[id]; const ts = parseInt(id);
-                // A voided bill is not a sale. It stays in orders/history, flagged, and is in the
-                // void log below; it is in no figure on this page. Every loop over orders here
-                // asks, and rollupDay asks the same, or All time would disagree with 30 Days.
-                if(isNaN(ts) || o.voided) continue;
+                if(isNaN(ts) || !isSale(o)) continue;
                 const amt = (o.payment && o.payment.total!=null) ? (Number(o.payment.total)||0) : 0;
                 if(prevStart!=null && ts>=prevStart && ts<prevEnd){
                     out.prevRev+=amt; out.prevOrders++;
@@ -1446,7 +1452,7 @@
             for(const id in orders){
                 const o = orders[id]; const ts = parseInt(id);
                 if(isNaN(ts)) continue;
-                if(o.voided){ r.type['Voided']++; continue; }
+                if(!isSale(o)){ if(o && o.voided) r.type['Voided']++; continue; }
                 const amt = (o.payment && o.payment.total!=null) ? (Number(o.payment.total)||0) : 0;
                 r.rev += amt; r.orders++;
                 const method = (o.payment && o.payment.method) ? String(o.payment.method) : 'Other';
@@ -1734,7 +1740,7 @@
                 q += it.q||0; rv += it.r||0; ords += it.o||0;
                 const bk = bucketKey(ts, unit); if(trend[bk]!==undefined) trend[bk] += it.q||0;
             }
-            for(const id in DATA){ const o=DATA[id]; const ts=parseInt(id); if(isNaN(ts)||ts<start||ts>=end||!o.items||o.voided) continue;
+            for(const id in DATA){ const o=DATA[id]; const ts=parseInt(id); if(isNaN(ts)||ts<start||ts>=end||!isSale(o)||!o.items) continue;
                 let hit=false;
                 for(const nm in o.items){ if(String(nm).split(" (")[0]===name){ const qq=Number(o.items[nm].qty)||0, pp=Number(o.items[nm].price)||0; q+=qq; rv+=qq*pp; hit=true; const bk=bucketKey(ts,unit); if(trend[bk]!==undefined) trend[bk]+=qq; } }
                 if(hit) ords++;
@@ -1835,7 +1841,7 @@
             // the lines back out of the same place, or this exports today and calls it
             // the range.
             const src = txnWindowed ? TXNWIN : DATA;
-            for(const id in src){ const o=src[id]; const ts=parseInt(id); if(!keep.has(ts) || !o.items || o.voided) continue;
+            for(const id in src){ const o=src[id]; const ts=parseInt(id); if(!keep.has(ts) || !isSale(o) || !o.items) continue;
                 const dt = o.timestamp || new Date(ts).toLocaleString('en-GB');
                 for(const nm in o.items){ const q=Number(o.items[nm].qty)||0, p=Number(o.items[nm].price)||0;
                     out.push([dt, o.orderType||'-', o.tableOrAddress||'-', nm, q, p, q*p, (o.payment&&o.payment.method)||'-']); }

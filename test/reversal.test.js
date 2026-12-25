@@ -303,8 +303,8 @@ const trail = (h) => h.writes.map(w => w.at + ' [' + Object.keys(w.value || {}).
     const { renderAddonCounts } = buildModule([extractFunction(src, 'renderAddonCounts')],
       { document: { getElementById: () => box }, escapeHTML: String }, ['renderAddonCounts']);
     const line = (qty) => ({ Latte: { qty: qty, price: 200, mods: ['Oat milk'] } });
-    renderAddonCounts({ a: { items: line(2) }, b: { items: line(5), voided: true } });
-    check('an add-on on a voided bill was not sold', /<td>Oat milk<\/td><td class="num">2<\/td>/.test(box.innerHTML), box.innerHTML);
+    renderAddonCounts({ a: { items: line(2) }, b: { items: line(5), voided: true }, c: { items: line(7), rejected: true } });
+    check('an add-on on a voided bill, or on a website order that was declined, was not sold', /<td>Oat milk<\/td><td class="num">2<\/td>/.test(box.innerHTML), box.innerHTML);
   }
 
   done();

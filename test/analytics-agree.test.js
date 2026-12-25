@@ -18,7 +18,7 @@
 //   several hours within a day, so the hour histogram can disagree;
 //   items with option suffixes, so base-name collapsing can disagree;
 //   more than one payment method and order type;
-//   a day with no orders at all, and one whose only bill was voided;
+//   a day with no orders at all, and one with nothing on it that was a sale;
 //   an order carrying a name that is in no category, so catOf's fallback is exercised.
 
 const { readPage, extractFunction, buildModule, suite } = require('./helpers');
@@ -29,7 +29,7 @@ const src = readPage('analytics.html');
 
 // The real functions, lifted out of the page rather than copied.
 const api = buildModule(
-  [ extractFunction(src, 'aggregate'), extractFunction(src, 'rollupDay'),
+  [ extractFunction(src, 'isSale'), extractFunction(src, 'aggregate'), extractFunction(src, 'rollupDay'),
     extractFunction(src, 'foldDailyInto'), extractFunction(src, 'bucketKey'),
     extractFunction(src, 'genBuckets'), extractFunction(src, 'bucketUnit') ],
   { // catOf comes from the live menu on the page; a fixed map here keeps the two paths
@@ -78,14 +78,20 @@ put(at(1, 8, 45),  { payment:{ total: 360 }, orderType:'Dine-in',
 put(at(1, 20, 30), { payment:{ total: 180, method:'Card' }, orderType:'Takeaway',
                      items:{ 'Toastie': { qty:1, price:180 } }, timestamp:'x', tableOrAddress:'T5', notes:'' });
 
-// ...and two bills that were voided, one on a day with others and one the whole of its
-// day. They are in the history like any other, marked, and belong in no figure from
-// either path. The two would agree about counting them just as readily, so the totals
-// below are written out.
+// ...and four that were not sales: two bills that were voided, and two website orders that
+// were declined, one of them already paid for. One of each is on a day with others, and the
+// other two are the whole of a day between them. They are in the history like any other,
+// marked, and belong in no figure from either path. The two would agree about counting them
+// just as readily, so the totals below are written out.
 put(at(3, 13, 0),  { payment:{ total: 9000, method:'UPI' }, orderType:'Dine-in', voided: true,
                      items:{ 'Pizza Margherita': { qty:20, price:450 } }, timestamp:'x', tableOrAddress:'T6', notes:'' });
 put(at(2, 14, 0),  { payment:{ total: 700, method:'Cash' }, orderType:'Delivery/Web', voided: true,
                      items:{ 'Mystery Special': { qty:1, price:700 } }, timestamp:'x', tableOrAddress:'T7', notes:'' });
+
+put(at(3, 16, 0),  { payment:{ total: 800, method:'UPI', verified: true }, orderType:'Delivery/Web', rejected: true, refundDue: true,
+                     items:{ 'Latte': { qty:4, price:200 } }, timestamp:'x', tableOrAddress:'T8', notes:'' });
+put(at(2, 15, 0),  { payment:{ total: 0, method:'UPI', verified: false }, orderType:'Delivery/Web', rejected: true, refundDue: false,
+                     items:{ 'Toastie': { qty:3, price:180 } }, timestamp:'x', tableOrAddress:'T9', notes:'' });
 
 check('the fixture spans several days with a gap in the middle',
       new Set(Object.keys(ORDERS).map(k => dayKeyOf(parseInt(k)))).size === 4,
@@ -117,10 +123,10 @@ const same = (name, a, b) => check(name, JSON.stringify(a) === JSON.stringify(b)
 
 check('the raw path found the orders at all', raw.orders === 6 && raw.rev === 2170,
       raw.orders + ' orders, ' + raw.rev + ' revenue');
-note('without this the comparison could pass on two empty results — or on two that count a voided bill');
+note('without this the comparison could pass on two empty results — or on two that count what was not a sale');
 {
   const before = api.aggregate(ORDERS, Object.assign({}, ctx, { start: at(2, 0, 0), prevStart: at(5, 0, 0), prevEnd: at(2, 0, 0) }));
-  check('nor is a voided bill in the days a range is compared with', before.prevRev === 1480 && before.prevOrders === 3 && before.prevItems === 7,
+  check('nor is a voided bill or a declined order in the days a range is compared with', before.prevRev === 1480 && before.prevOrders === 3 && before.prevItems === 7,
         before.prevOrders + ' orders, ' + before.prevRev + ' revenue, ' + before.prevItems + ' items');
 }
 
@@ -147,7 +153,7 @@ note('itemAgg carries the category too, so a mis-derived one fails here rather t
   note('which is why the transactions table keeps its own raw fetch — a rollup cannot');
   note('answer "find the order with this note in it"');
   const none = rollups[dayKeyOf(at(2, 14, 0))];
-  check('a day whose only bill was voided sold nothing, and is stored saying why',
+  check('a day with a voided bill and a declined order, and no other, sold nothing',
         none.orders === 0 && none.rev === 0 && none.type.Voided === 1 && !Object.keys(none.item).length, JSON.stringify(none));
 }
 

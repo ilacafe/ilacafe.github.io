@@ -68,7 +68,7 @@ const worth = (it) => Object.keys(it).reduce((s, k) => s + it[k].qty * PRICE[k],
 // ---- the days before today, already closed
 //
 // Two of them, each with a day total stored in the shape it was stored in before any of
-// this: no idea that a bill can be voided, and counting the one that was.
+// this: no idea that a bill can be voided or an order declined, and counting both.
 const closedBill = (ts, where, it, pay, extra) => [ts + '-' + Math.random().toString(36).slice(2, 7), Object.assign({
   timestamp: 'then', source: 'POS Walk-in', orderType: 'Dine-in', tableOrAddress: where, notes: '', items: it,
   payment: Object.assign({ total: worth(it), verified: true, ref: null }, pay)
@@ -80,6 +80,8 @@ const [Y2, y2] = closedBill(YDAY + 3600000, 'Table 22', items(1, 0), { method: '
 const [O1, o1] = closedBill(OLD, 'Table 31', items(5, 0), { method: 'UPI', upi: [CURRENT] },
   { voided: true, voidReason: 'rung up twice', voidBy: 'Owner', voidAt: OLD + 60000 });
 const [O2, o2] = closedBill(OLD + 3600000, 'Table 32', items(0, 1), { method: 'Cash' });
+const [O3, o3] = closedBill(OLD + 7200000, 'Takeaway — Farah', items(3, 0), { method: 'UPI' },
+  { source: 'Web App', orderType: 'Takeaway', rejected: true, refundDue: true });       // declined, and it had been paid for
 const oldRollup = (orders) => {
   const r = { rev: 0, orders: 0, pay: {}, type: { 'Dine-in': 0, Takeaway: 0, Delivery: 0 }, hour: new Array(24).fill(0), item: {} };
   for (const [k, o] of orders) {
@@ -120,8 +122,8 @@ const oldRollup = (orders) => {
       gstin: '05CPEPP3821F1Z4', prefix: 'ILA', sac: '996331', rate: 5, mode: 'accounts', accounts: { [key(CURRENT)]: true } } },
     pos: { cashDrawer: 1000, upiTotal: 0 },
     orders: {
-      history: { [Y1]: y1, [Y2]: y2, [O1]: o1, [O2]: o2 },
-      daily: { [dayOf(YDAY)]: oldRollup([[Y1, y1], [Y2, y2]]), [dayOf(OLD)]: oldRollup([[O1, o1], [O2, o2]]) }
+      history: { [Y1]: y1, [Y2]: y2, [O1]: o1, [O2]: o2, [O3]: o3 },
+      daily: { [dayOf(YDAY)]: oldRollup([[Y1, y1], [Y2, y2]]), [dayOf(OLD)]: oldRollup([[O1, o1], [O2, o2], [O3, o3]]) }
     }
   });
 
@@ -190,7 +192,7 @@ const oldRollup = (orders) => {
     // The same figures, added up here from what the database holds.
     const truth = () => {
       const h = srv.get('orders/history') || {}; const t = { rev: 0, orders: 0, items: 0, sold: { [COFFEE]: 0, [BUN]: 0 } };
-      for (const k in h) { if (h[k].voided) continue; t.rev += h[k].payment.total; t.orders++; for (const n in h[k].items) { t.items += h[k].items[n].qty; t.sold[n] += h[k].items[n].qty; } }
+      for (const k in h) { if (h[k].voided || h[k].rejected) continue; t.rev += h[k].payment.total; t.orders++; for (const n in h[k].items) { t.items += h[k].items[n].qty; t.sold[n] += h[k].items[n].qty; } }
       return t;
     };
     // The card below the best sellers opens on one of them and says how many it sold.
@@ -386,6 +388,33 @@ const oldRollup = (orders) => {
       check('and its invoice is cancelled', !!ref && srv.get('gst/invoices/' + ref + '/status') === 'cancelled', String(ref) + ' ' + srv.get('gst/invoices/' + ref + '/status'));
     }
 
+    // ==================================================== a website order the café declined
+    //
+    // It never became a bill, so there is nothing to void. It is kept in the history marked
+    // declined, with the customer's money on it if they had paid, and Analytics counted it as
+    // a sale: an order, its items, and the money that was owed back.
+    {
+      await range(N, '30d');
+      const was = await seen(N);
+      srv.write('orders/pendingWeb/w2', { orderType: 'Takeaway', tableOrAddress: 'Takeaway — Meera', items: items(3, 0), total: 360, gated: true, phone: '9990001112',
+        upiId: CURRENT, trackId: 'tk-meera', billedAt: Date.now() - 60000, createdAt: Date.now() - 90000 });
+      srv.write('orders/pendingWeb/w3', { orderType: 'Takeaway', tableOrAddress: 'Takeaway — Kabir', items: items(0, 1), total: 180, gated: true, phone: '9990001113',
+        trackId: 'tk-kabir', createdAt: Date.now() - 90000 });
+      await quiet(400);
+      srv.write('payments/incoming/412200000012', { ref: '412200000012', amount: 360, at: Date.now(), bankTime: Date.now() - 5000, bank: 'hdfc', acct: '1234', payer: 'MEERA' });
+      await quiet(1000);
+      await T.evaluate(() => window.rejectWebOrder('w2')); await quiet(1000);
+      await T.evaluate(() => window.rejectWebOrder('w3')); await quiet(1000);
+      const declined = Object.values(srv.get('orders/history') || {}).filter(o => o.rejected && /Meera|Kabir/.test(o.tableOrAddress));
+      const owed = Object.values(srv.get('orders/refundsDue') || {});
+      check('two website orders declined on the till are kept as that, one of them with ₹360 to give back',
+            declined.length === 2 && declined.some(o => o.payment.total === 360) && owed.length === 1 && owed[0].amount === 360 && owed[0].status === 'due', JSON.stringify([declined, owed]));
+      await range(N, '30d');
+      const s = await seen(N), t = truth(), file = await itemLines(N);
+      check('neither is in any figure in Analytics', agrees(s, t) && s.rev === was.rev && s.orders === was.orders, say(s, t) + '; it was ₹' + was.rev + ' in ' + was.orders);
+      check('nor in its list of transactions, or the file it exports', /Table 22/.test(file) && !/Meera|Kabir|Farah/.test(s.txns + file), s.txns.slice(0, 200) + ' … ' + file.slice(0, 200));
+    }
+
     // ==================================================== a bill the last item-void closed
     {
       const before = money();
@@ -512,8 +541,8 @@ const oldRollup = (orders) => {
       await N2.waitForFunction(() => { const e = document.getElementById('k-ord'); return e && /[1-9]/.test(e.textContent); }, null, { timeout: 15000 });
       await range(N2, 'all');
       let s = await seen(N2), t = truth();
-      check('All time does not count a bill that was voided before any of this', agrees(s, t), say(s, t));
-      note('its day had been added up and stored with the bill in it, and nothing ever looked again');
+      check('All time does not count a bill voided or an order declined before any of this', agrees(s, t), say(s, t));
+      note('their day had been added up and stored with both in it, and nothing ever looked again');
       check('and the day is stored right from now on', (srv.get('orders/daily/' + dayOf(OLD)) || {}).rev === 180, JSON.stringify(srv.get('orders/daily/' + dayOf(OLD))));
 
       // The rest of that bill: its account still counts it, and nothing said it could be done.

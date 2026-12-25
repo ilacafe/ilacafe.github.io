@@ -948,6 +948,10 @@ costs money:
   that counts bills belongs on that list. A bill from before payments were kept is asked
   about if it was paid in more than one way, rather than guessed. One that was voided
   before any of this has a **Finish** button, which does the rest and leaves the till alone.
+  A website order the café declines is kept beside the bills, marked, and Analytics counted
+  that too: an order, its items, and the customer's money if they had paid, which is owed
+  back to them. What is a sale is one question now, `isSale` in `analytics.html`, and every
+  loop over orders there asks it.
   `void-bill-browser` puts the till, the owner's screen and Analytics on one database, voids
   a bill of every kind, and looks for it in all of them. The rules suite runs the page's own
   void in the emulator: a database refuses an update whole, so one path the owner may not
