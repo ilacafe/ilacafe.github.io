@@ -661,7 +661,7 @@
 
 <div class="admin-card">
             <h2>Void a Bill</h2>
-            <p class="rec-note">Reverse a settled bill — refunds, billing errors, or cancellations after payment. The sale is reversed in the till and a visible reversal line is written to the ledger; the original bill is kept in history, flagged as voided. Admin only.</p>
+            <p class="rec-note">Reverse a settled bill — refunds, billing errors, or cancellations after payment. It comes out of the till, the UPI account it was paid into, UPI Payment Verification and Analytics, and its GST invoice is cancelled. The bill itself is kept, marked voided, in the till's History, with a line in the cash-up. No money is sent back to anybody by this. Admin only.</p>
             <details id="void-bill-details">
                 <summary style="cursor:pointer; font-weight:700; letter-spacing:1px; text-transform:uppercase; font-size:0.8rem; padding:8px 0;">Recent bills</summary>
                 <div id="void-bill-status" class="rec-note" style="margin:10px 0;"></div>
@@ -967,7 +967,7 @@
     <!-- Watches for a newer deploy and offers a reload. This screen may be open
          all day, and the service worker only applies a new build on the next
          open. Keep data-build in step with build.json — npm test checks it. -->
-    <script src="/build-check.js" data-build="2026-12-23.1"></script>
+    <script src="/build-check.js" data-build="2026-12-25.1"></script>
     <!-- The app's own way of saying something. alert() blocks the event loop, which
          on a till means it stops receiving orders while it is up. See dialogs.js. -->
     <script src="/dialogs.js"></script>
@@ -1474,7 +1474,11 @@
         let uvLedger = {}, uvReview = {}, uvCarry = {}, uvTab = 'review';
         function loadUPIVerification(){
             db.ref('pos/ledgerEntries').on('value', s => { uvLedger = s.val() || {}; renderUPIVerification(); }, window.ilaRefused("pos/ledgerEntries"));
-            db.ref('upiReview').on('value', s => { uvReview = s.val() || {}; renderUPIVerification(); }, window.ilaRefused("upiReview"));
+            db.ref('upiReview').on('value', s => {
+                uvReview = s.val() || {};
+                renderUPIVerification();
+                if (uvhArchive && uvhArchive !== 'loading') renderUPIHistory2();     // a closed day's bill can be voided too
+            }, window.ilaRefused("upiReview"));
             // Payments parked at EOD while still unverified. Without this they disappear from
             // review the moment the day closes — which is exactly when the last bills of the
             // night are still waiting on a bank email.
@@ -1489,13 +1493,13 @@
                 const e = uvLedger[k]; if (!e || e.type !== 'upi_income') continue;
                 const payId = e.payId || k;
                 const rv = uvReview[payId] || null;
-                rows.push({ payId, amount: parseFloat(e.amount)||0, reason: e.reason||'', date: e.date||'', ts: e.ts||0, ref: e.ref||null, bankTag: e.bankTag||null, ledgerState: e.state||'unverified', reviewState: rv && rv.state, note: rv && rv.note });
+                rows.push({ payId, amount: parseFloat(e.amount)||0, reason: e.reason||'', date: e.date||'', ts: e.ts||0, ref: e.ref||null, bankTag: e.bankTag||null, tip: parseFloat(e.tip)||0, ledgerState: e.state||'unverified', reviewState: rv && rv.state, note: rv && rv.note, voided: !!(rv && rv.void) });
             }
             for (const payId in uvCarry){
                 const c = uvCarry[payId]; if (!c) continue;
                 if (rows.some(r => r.payId === payId)) continue;      // still in the live ledger
                 const rv = uvReview[payId] || null;
-                rows.push({ payId, amount: parseFloat(c.amount)||0, reason: c.reason||'', date: '', ts: c.ts||0, ref: c.ref||null, bankTag: c.bankTag||null, ledgerState: c.state||'unverified', reviewState: rv && rv.state, note: rv && rv.note, carried: c.day || true });
+                rows.push({ payId, amount: parseFloat(c.amount)||0, reason: c.reason||'', date: '', ts: c.ts||0, ref: c.ref||null, bankTag: c.bankTag||null, tip: 0, ledgerState: c.state||'unverified', reviewState: rv && rv.state, note: rv && rv.note, voided: !!(rv && rv.void), carried: c.day || true });
             }
             rows.sort((a,b)=> b.ts - a.ts);
             for (const r of rows){
@@ -1556,6 +1560,10 @@
                     } else {
                         right = '<span style="color:#7CFC9A; font-weight:bold; white-space:nowrap;">✓ bank</span>';
                     }
+                } else if (r.voided){
+                    // Not somebody's decision about the payment, so not theirs to take back:
+                    // the bill is gone (voidBill), and a void is not undone.
+                    right = '<span style="color:#ff9e9e; font-weight:bold; white-space:nowrap;">bill voided</span>';
                 } else {
                     right = '<button class="rec-mini" onclick="uvUnignore(\''+r.payId+'\')">Un-ignore</button>';
                 }
@@ -1636,7 +1644,7 @@
             const box = document.getElementById('addon-counts'); if (!box) return;
             const tally = {};
             for (const k in hist){
-                const o = hist[k]; if (!o || !o.items) continue;
+                const o = hist[k]; if (!o || !o.items || o.voided || o.rejected) continue;   // not sold
                 for (const nm in o.items){
                     const it = o.items[nm]; const qty = parseInt(it.qty) || 0;
                     (it.mods || []).forEach(m => { tally[m] = (tally[m] || 0) + qty; });
@@ -2094,12 +2102,40 @@
         };
 
         // ===== VOID A BILL (admin only) =====
-        // Reverses a SETTLED bill: (1) reverses the till (cashDrawer or upiTotal), (2) writes a
-        // visible compensating reversal line to the ledger, (3) flags the archived order voided.
-        // The original archive row is KEPT (never deleted) so the audit trail stays honest. If the
-        // bill was UPI bank-verified, the money genuinely arrived — the void notes this so the
-        // reconciliation/bank statement still matches; only the SALE is reversed.
+        // Takes a SETTLED bill back out of everywhere that settling it put it. The bill itself
+        // is KEPT (never deleted), flagged, so the audit trail stays honest.
+        //
+        // This is the list, and it used to be its first two rows. The sale stayed in Analytics,
+        // in its UPI account's month, among the payments waiting for the bank, in the till's
+        // History and on a GST invoice. Anywhere new that a bill is counted needs a row here
+        // and a question in test/void-bill-browser.test.js, which goes and looks in all of them.
+        //
+        //   orders/history     the flag. Analytics, the GST list and the add-on counts skip on it
+        //   pos/upiTotal,      what was booked, each way it was booked, with a line in the
+        //   pos/cashDrawer       cash-up for each
+        //   upiRouting/totals  the account it was paid into, in the month it was counted in
+        //   upiReview          the payment: settled, so nothing waits for it and the till's
+        //                        reconciler gives it no bank credit (upiVoided, pos.html)
+        //   pos/unverified     the same payment, if its day closed while it was waiting
+        //   pos/bills          the till's copy: History, the cups, the closing's bill count
+        //   gst/               the invoice and the customer's copy: cancelled, number kept
+        //   security/voids     the void log, which is also how an open Analytics hears of it
+        //   orders/daily       its day's stored total: marked out of date, to be added up again
+        //
+        // It moves no money. A payment that really arrived is still in the account, and the
+        // owner is told so before they say yes.
         let voidBillsCache = {};
+        // What a bill was paid with, in a word. The record's own `method` is the LAST payment's.
+        function paidBy(p){
+            const ways = Array.from(new Set(Object.values((p && p.pays) || {}).map(x => x.how)));
+            return ways.length > 1 ? 'UPI + Cash' : ways[0] || String((p && p.method) || '');
+        }
+        // What a bill came to. One that was part-paid and then had everything taken off it on the
+        // till came to nothing, and what there is to take back is what was paid.
+        function billWorth(p){
+            const total = parseFloat(p && p.total) || 0;
+            return total > 0 ? total : Object.values((p && p.pays) || {}).reduce((s, x) => s + (parseFloat(x.amt) || 0), 0);
+        }
         window.loadVoidBills = function(){
             const box = document.getElementById('void-bill-list');
             const status = document.getElementById('void-bill-status');
@@ -2110,28 +2146,30 @@
                 for (const key in voidBillsCache){
                     const o = voidBillsCache[key]; if (!o) continue;
                     if (o.rejected) continue;   // rejected orders aren't sales — Refunds Due handles those
-                    const total = (o.payment && o.payment.total != null) ? parseFloat(o.payment.total) : 0;
+                    const total = billWorth(o.payment);
                     if (!(total > 0)) continue;   // skip zero/blank
                     const ts = parseInt(String(key).split('-')[0], 10) || 0;
-                    rows.push({ key, o, total, ts, method: (o.payment && o.payment.method) || '', where: o.tableOrAddress || o.orderType || '', voided: !!o.voided });
+                    rows.push({ key, o, total, ts, method: paidBy(o.payment), where: o.tableOrAddress || o.orderType || '', voided: !!o.voided });
                 }
                 rows.sort((a,b)=> b.ts - a.ts);
                 if (!rows.length){ box.innerHTML = "<p style=' font-size:0.9rem;'>No settled bills found.</p>"; status.innerText=''; return; }
                 const inr = n => '₹' + Math.round(n).toLocaleString('en-IN');
                 const fmt = ts => { try { return new Date(ts).toLocaleString('en-IN',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}); } catch(e){ return ''; } };
+                const press = (r, what) => '<button class="btn-action" style="white-space:nowrap; flex-shrink:0;" onclick="voidBill(\''+r.key+'\')">'+what+'</button>';
                 // Stacked rows (not a wide table): info on the left wraps naturally, the Void
                 // button is pinned right and always visible — no horizontal scroll to reach it.
                 let html = '';
                 rows.forEach(r => {
-                    const right = r.voided
-                        ? '<span style="color:#ff9e9e; font-weight:bold; font-size:0.8rem; white-space:nowrap;">VOIDED</span>'
-                        : '<button class="btn-action" style="white-space:nowrap; flex-shrink:0;" onclick="voidBill(\''+r.key+'\')">Void</button>';
+                    // Voided when a void reached the till and nothing else: the rest can still be done.
+                    const right = !r.voided ? press(r, 'Void')
+                        : !r.o.voidedEverywhere ? press(r, 'Finish')
+                        : '<span style="color:#ff9e9e; font-weight:bold; font-size:0.8rem; white-space:nowrap;">VOIDED</span>';
                     html += '<div style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; border-bottom:1px solid rgba(255,255,255,0.08);'+'">'
                           +   '<div style="min-width:0; flex:1;">'
                           +     '<div style="font-weight:700;">'+escapeHTML(r.where || 'Bill')+' · '+inr(r.total)
                           +       (r.voided ? ' <span class="badge">Voided</span>' : '')+'</div>'
-                          +     '<div style="font-size:0.78rem;  margin-top:2px;">'+escapeHTML(fmt(r.ts))+' · '+escapeHTML(String(r.method))+'</div>'
-                          +     (r.voided && r.voidReason ? '<div style="font-size:0.75rem;  margin-top:3px;">voided: '+escapeHTML(r.voidReason)+(r.o.voidBy?' — '+escapeHTML(r.o.voidBy):'')+'</div>' : '')
+                          +     '<div style="font-size:0.78rem;  margin-top:2px;">'+escapeHTML(fmt(r.ts))+' · '+escapeHTML(r.method)+'</div>'
+                          +     (r.voided && r.o.voidReason ? '<div style="font-size:0.75rem;  margin-top:3px;">voided: '+escapeHTML(r.o.voidReason)+(r.o.voidBy?' — '+escapeHTML(r.o.voidBy):'')+'</div>' : '')
                           +   '</div>'
                           +   right
                           + '</div>';
@@ -2140,81 +2178,236 @@
                 status.innerText='';
             }).catch(e => { status.innerText = 'Could not load bills: ' + (e && e.message ? e.message : e); });
         };
+        // The local day a moment fell on, as orders/daily is keyed. Its first seven characters
+        // are the month, as upiRouting/totals is.
+        function localDay(ts){
+            const d = new Date(ts);
+            return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        }
+        // What to take back: [{ payId, amt, how, via, at }], as the till booked it.
+        //
+        // The till keeps a bill's payments on it (billPays, pos.html). What they do not account
+        // for is a bill rung up before it did — all of it, or the part paid before — and for
+        // that there is what the till called the bill that day, or the method it closed on. If
+        // those say it was paid in more than one way, `ask` is the amount to ask about: how it
+        // was divided was never written down, and guessing is how ₹240 of UPI came out of the
+        // cash drawer.
+        function voidPays(rec, bill, at){
+            const p = rec.payment || {}, kept = p.pays || {};
+            const pays = Object.keys(kept).map(id => ({ payId: id, amt: parseFloat(kept[id].amt) || 0, how: kept[id].how === 'UPI' ? 'UPI' : 'Cash', via: kept[id].via || null, at: parseFloat(kept[id].at) || at }));
+            const rest = Math.round(((parseFloat(p.total) || 0) - pays.reduce((s, x) => s + x.amt, 0)) * 100) / 100;
+            const accounts = Object.values(p.upi || {});
+            if (rest <= 0.5) return { pays, accounts, ask: 0 };        // a pay link is a few paise short by design
+            const label = String((bill && bill.method) || p.method || ''), upi = /upi/i.test(label);
+            if (/partial/i.test(label) || (upi && /cash/i.test(label)) || accounts.length > (upi ? 1 : 0)) return { pays, accounts, ask: rest };
+            pays.push({ payId: null, amt: rest, how: upi ? 'UPI' : 'Cash', via: accounts[0] || null, at });
+            return { pays, accounts, ask: 0 };
+        }
         // Same shape as a refund, and the same two ways it could go wrong. The extra hazard
         // here is that voidBillsCache is a one-shot read: it says what was true when the list
         // was last loaded, so "already voided" can be hours stale and a bill voided elsewhere
         // still shows a live Void button. The flag is re-read against the database below.
+        //
+        // One void of a bill at a time, from the first question on: between the questions it is
+        // reading, with the list and its button in plain view. On a dropped connection that can
+        // be a long time, so a second press is told so.
         window._voiding = {};
         window.voidBill = async function(key){
-            const rec = voidBillsCache[key]; if (!rec) return;
-            if (rec.voided){ ilaToast('This bill is already voided'); return; }
-            if (window._voiding[key]) return;
-            const total = (rec.payment && rec.payment.total != null) ? parseFloat(rec.payment.total) : 0;
-            const method = (rec.payment && rec.payment.method) || '';
-            const where = rec.tableOrAddress || rec.orderType || 'bill';
-            const isUpi = /upi/i.test(String(method));
-            const wasVerified = !!(rec.payment && rec.payment.verified);
-            const reason = await ilaAskText('Void ' + where, '₹' + Math.round(total) + ', ' + method + '.', { placeholder: 'Reason', label: 'Reason for voiding this bill', maxlength: 160 });
-            if (reason === null) return;
-            if (!reason.trim()){ ilaToast('A reason is required to void a bill'); return; }
-            let extra = '';
-            if (isUpi && wasVerified) extra = '\n\nNote: this UPI bill was bank-verified — the money DID arrive in your account. Voiding reverses the sale in the till, but you may need to refund the customer separately. Continue?';
-            if (!await ilaAsk('Void this bill?', 'It reverses ₹' + Math.round(total) + ' from the till.' + extra, { ok: 'Void bill', cancel: 'Cancel' })) return;
-
-            const by = (window.currentAdmin && window.currentAdmin.name) || 'admin';
-            const now = Date.now();
+            if (window._voiding[key]){ ilaToast('Still working on that bill'); return; }
             window._voiding[key] = true;
+            try { await takeBillOut(key); } finally { delete window._voiding[key]; }
+        };
+        async function takeBillOut(key){
+            const rec = voidBillsCache[key]; if (!rec) return;
+            // FINISHING: this bill was voided when a void reversed the till and stopped there.
+            // Everything below still has to happen to it, except the till.
+            const finishing = !!rec.voided && !rec.voidedEverywhere;
+            if (rec.voided && !finishing){ ilaToast('This bill is already voided'); return; }
+            const r2 = n => Math.round(n * 100) / 100;
+            const inr = n => '₹' + r2(n).toLocaleString('en-IN');
+            const acct = v => { const c = upiCfg[upiKey(v)] || {}; return c.label || c.id || v; };
+            const total = billWorth(rec.payment);
+            const where = rec.tableOrAddress || rec.orderType || 'bill';
+            const at = parseInt(key) || Date.now();
+            let reason = finishing ? rec.voidReason : await ilaAskText('Void ' + where, '₹' + Math.round(total) + ', ' + paidBy(rec.payment) + '.', { placeholder: 'Reason', label: 'Reason for voiding this bill', maxlength: 160 });
+            if (reason === null) return;
+            reason = String(reason || '').trim();
+            if (!reason && !finishing){ ilaToast('A reason is required to void a bill'); return; }
+
+            let pays, billId, inv = null, arrived;
+            const off = {};          // what comes off each account, by the month it was counted in
             try {
+                const bills = (await db.ref('pos/bills').once('value')).val() || {};
+                billId = Object.keys(bills).find(k => bills[k] && bills[k].key === key) || null;
+                const paid = voidPays(rec, billId && bills[billId], at);
+                pays = paid.pays;
+                if (paid.ask){
+                    let left = paid.ask;
+                    for (const v of (paid.accounts.length ? paid.accounts : [null])){
+                        const t = await ilaAskText('How much was paid by UPI' + (v ? ' to ' + acct(v) : '') + '?',
+                            'This bill was paid in more than one way, before the till kept a note of each. ' + inr(left) + ' of it is not accounted for. What you leave out is taken as cash.',
+                            { inputmode: 'decimal', placeholder: '₹0', label: 'Amount paid by UPI', maxlength: 10 });
+                        if (t === null) return;
+                        const n = r2(parseFloat(String(t).replace(/[^0-9.]/g, '')));
+                        if (!(n >= 0 && n <= left)){ ilaToast('Enter an amount from 0 to ' + inr(left)); return; }
+                        if (n > 0) pays.push({ payId: null, amt: n, how: 'UPI', via: v, at });
+                        left = r2(left - n);
+                    }
+                    if (left > 0) pays.push({ payId: null, amt: left, how: 'Cash', via: null, at });
+                }
+                // Its line in the payment list, for a bill that does not name its payments — if
+                // exactly one line could be it. If not, it is left there to be set aside by hand.
+                const g = uvClassify(), list = g.review.concat(g.auto, g.ignored);
+                const label = (rec.source === 'Web App' ? 'Web: ' : '') + where;
+                pays.filter(x => x.how === 'UPI' && !x.payId).forEach(x => {
+                    const fits = list.filter(r => (r.reason === label || r.reason.indexOf(label + ' (UPI') === 0) &&
+                        Math.abs(r.amount - r.tip - x.amt) < 0.5 && r.ts > at - 30*60000 && r.ts < at + 2*60000);
+                    if (fits.length === 1) x.payId = fits[0].payId;
+                });
+                // Did the money come? On the word of the bank, or of whoever marked it verified on
+                // this page — not the cashier's. A payment confirmed by hand at the counter is
+                // `verified` on the bill's record too, and used to be reported here as the bank's.
+                arrived = !!(rec.payment && rec.payment.ref) || pays.some(x => x.payId && list.some(r => r.payId === x.payId && (r.ledgerState === 'verified' || r.reviewState === 'verified')));
+                pays.forEach(x => {
+                    if (x.how !== 'UPI' || !x.via) return;
+                    const month = localDay(x.at).slice(0, 7), k = upiKey(x.via), id = month + '/' + k;
+                    if (!off[id]) off[id] = { month: month, key: k, vpa: x.via, amt: 0 };
+                    off[id].amt += x.amt;
+                });
+                // Refused until the rules that cover gst/ are deployed, and then there is nothing
+                // there to cancel.
+                const ref = await db.ref('gst/byBill/' + key).once('value').then(s => s.val(), () => null);
+                if (ref) inv = (await db.ref('gst/invoices/' + ref).once('value')).val();
+                if (inv && inv.status === 'cancelled') inv = null;
+            } catch(e){
+                ilaTell('Could not look this bill up', (e && e.message ? e.message : String(e)) + '\n\nNothing was changed — try again.');
+                return;
+            }
+            const sum = how => r2(pays.reduce((s, x) => s + (x.how === how ? x.amt : 0), 0));
+            const upi = sum('UPI'), cash = sum('Cash');
+
+            // What it is about to do, in the owner's words, before they say yes to it.
+            const out = [];
+            if (upi && !finishing) out.push('today’s UPI: ' + inr(upi));
+            if (cash && !finishing) out.push('the cash drawer: ' + inr(cash));
+            Object.keys(off).forEach(id => { const o = off[id]; out.push(acct(o.vpa) + '’s total for ' + new Date(o.month + '-15').toLocaleDateString('en-IN', { month: 'long' }) + ': ' + inr(o.amt)); });
+            if (inv) out.push('GST invoices: ' + inv.no + ' is cancelled');
+            out.push('Analytics' + (upi ? ' and UPI Payment Verification' : ''));
+            let said = 'It comes out of:\n\n• ' + out.join('\n• ');
+            if (billId) said += '\n\nThe bill stays in the till’s History, marked voided.';
+            if (!finishing && !billId) said += '\n\nIts own day is already closed. That day’s cash-up stays as it was.';
+            if (pays.some(x => x.how === 'UPI' && !x.via)) said += '\n\nThe bill does not say which UPI account was paid, so no account’s total changes for that part.';
+            if (arrived) said += '\n\nThe UPI money did arrive in your account. Voiding does not send it back, so refund the customer separately if you owe them.';
+            if (finishing) said = 'It was voided when a void only reached the till. This takes care of the rest. ' + said + '\n\nIf you have already corrected any of these totals by hand, cancel this.';
+            if (!await ilaAsk(finishing ? 'Finish voiding this bill?' : 'Void this bill?', said, { ok: finishing ? 'Finish' : 'Void bill', cancel: 'Cancel' })) return;
+
+            const by = (finishing && rec.voidBy) || (window.currentAdmin && window.currentAdmin.name) || 'admin';
+            const now = Date.now(), when = (finishing && rec.voidAt) || now;
+            try {
+                // ONE write, not three — and not twelve. Flagging the order, reversing the till and
+                // writing the compensating ledger line were three awaits in a row, and any one of
+                // them could be the last to land. Stopping after the first marks the bill VOIDED
+                // with the till never reversed — and the button is gone, so nobody can finish it.
+                // Stopping after the second reverses the money and leaves the bill looking unvoided,
+                // so it gets reversed again. The message below claimed nothing had changed either way.
+                //
+                // A multi-path update is atomic: all of it or none, and the message is the truth.
+                // Each path is spelled out from its first word so the access map, which is derived
+                // from this source, can place it: a write it cannot place is a write the database
+                // rules never get reviewed against.
+                const updates = {};
+                if (!finishing){
+                    updates['orders/history/' + key + '/voided'] = true;
+                    updates['orders/history/' + key + '/voidReason'] = reason;
+                    updates['orders/history/' + key + '/voidBy'] = by;
+                    updates['orders/history/' + key + '/voidAt'] = now;
+                    updates['orders/history/' + key + '/paymentVerifiedAtVoid'] = arrived;
+                    const line = (type, amt) => ({
+                        date: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),
+                        type: type,
+                        amount: -Math.abs(amt),
+                        reason: 'VOID: ' + where + ' — ' + reason + ' (' + by + ')',
+                        ts: firebase.database.ServerValue.TIMESTAMP,
+                        voidOf: key
+                    });
+                    if (upi){
+                        updates['pos/upiTotal'] = firebase.database.ServerValue.increment(-upi);
+                        updates['pos/ledgerEntries/' + db.ref('pos/ledgerEntries').push().key] = line('void_upi', upi);
+                    }
+                    if (cash){
+                        updates['pos/cashDrawer'] = firebase.database.ServerValue.increment(-cash);
+                        updates['pos/ledgerEntries/' + db.ref('pos/ledgerEntries').push().key] = line('void_cash', cash);
+                    }
+                }
+                updates['orders/history/' + key + '/voidedEverywhere'] = true;
+                for (const id in off){
+                    const o = off[id];
+                    // Never below nothing: a month can be set by hand (upiAdjust), and may have
+                    // been set lower than this since.
+                    const has = parseFloat((await db.ref('upiRouting/totals/' + o.month + '/' + o.key).once('value')).val()) || 0;
+                    const take = r2(Math.min(o.amt, has));
+                    if (take > 0) updates['upiRouting/totals/' + o.month + '/' + o.key] = firebase.database.ServerValue.increment(-take);
+                }
+                pays.forEach(x => {
+                    if (x.how !== 'UPI' || !x.payId) return;
+                    // 'ignored' is what the till's closing and the Worker's two-hour alert already
+                    // leave alone; `void` is what tells it from a payment somebody chose to ignore.
+                    updates['upiReview/' + x.payId] = { state: 'ignored', void: true, note: 'Bill voided' + (reason ? ' — ' + reason : ''), by: by, at: now };
+                    // A parked row that HAS its credit stays until the Worker has filed it: it is
+                    // what says that credit is spent.
+                    const parked = uvCarry[x.payId];
+                    if (parked && parked.state !== 'verified') updates['pos/unverified/' + x.payId] = null;
+                });
+                if (billId){
+                    updates['pos/bills/' + billId + '/voided'] = true;
+                    updates['pos/bills/' + billId + '/voidReason'] = reason;
+                    updates['pos/bills/' + billId + '/voidBy'] = by;
+                    updates['pos/bills/' + billId + '/voidAt'] = when;
+                }
+                if (inv){
+                    const why = ('Bill voided' + (reason ? ' — ' + reason : '')).slice(0, 200);
+                    updates['gst/invoices/' + inv.fy + '/' + inv.seq + '/status'] = 'cancelled';
+                    updates['gst/invoices/' + inv.fy + '/' + inv.seq + '/cancelledAt'] = firebase.database.ServerValue.TIMESTAMP;
+                    updates['gst/invoices/' + inv.fy + '/' + inv.seq + '/cancelledBy'] = by;
+                    updates['gst/invoices/' + inv.fy + '/' + inv.seq + '/cancelReason'] = why;
+                    updates['gst/public/' + inv.token + '/status'] = 'cancelled';
+                    updates['gst/public/' + inv.token + '/cancelledAt'] = firebase.database.ServerValue.TIMESTAMP;
+                    updates['gst/public/' + inv.token + '/cancelReason'] = why;
+                }
+                updates['security/voids/' + db.ref('security/voids').push().key] = {
+                    time: new Date(when).toLocaleString(), ts: when, table: where, item: 'Whole bill',
+                    value: total, reason: reason, by: by, bill: key
+                };
+                // Analytics adds a closed day up once and stores it, with how many of its bills were
+                // voided. Taking that count away is what says the day has changed (rollupIsCurrent).
+                const day = localDay(at);
+                const stored = await db.ref('orders/daily/' + day + '/type/Voided').once('value').then(s => s.val(), () => null);
+                if (stored !== null) updates['orders/daily/' + day + '/type/Voided'] = null;
                 // The list this button came from may be hours old. Ask the database, not the
                 // cache, whether this bill has already been reversed — otherwise a bill voided
                 // on another device gets reversed a second time and the till is out by its value.
-                const already = await db.ref('orders/history/' + key + '/voided').once('value');
+                // Asked last, with everything else read, so nothing comes between it and the write.
+                const already = finishing ? await db.ref('orders/history/' + key + '/voidedEverywhere').once('value')
+                                          : await db.ref('orders/history/' + key + '/voided').once('value');
                 if (already.val()){
-                    delete window._voiding[key];
                     ilaToast('This bill has already been voided somewhere else');
                     loadVoidBills();
                     return;
                 }
-                // ONE write, not three. Flagging the order, reversing the till and writing the
-                // compensating ledger line were three awaits in a row, and any one of them could
-                // be the last to land. Stopping after the first marks the bill VOIDED with the
-                // till never reversed — and the button is gone, so nobody can finish it. Stopping
-                // after the second reverses the money and leaves the bill looking unvoided, so it
-                // gets reversed again. The message below claimed nothing had changed either way.
-                //
-                // A multi-path update is atomic: all three or none, and the message is the truth.
-                const ledgerKey = db.ref('pos/ledgerEntries').push().key;
-                const updates = {};
-                updates['orders/history/' + key + '/voided'] = true;
-                updates['orders/history/' + key + '/voidReason'] = reason.trim();
-                updates['orders/history/' + key + '/voidBy'] = by;
-                updates['orders/history/' + key + '/voidAt'] = now;
-                updates['orders/history/' + key + '/paymentVerifiedAtVoid'] = wasVerified;
-                // Written as two literals rather than one ternary key so the access map can see
-                // which node this reverses. It is derived from the source, and a write it cannot
-                // place is a write the database rules never get reviewed against.
-                if (isUpi) updates['pos/upiTotal'] = firebase.database.ServerValue.increment(-total);
-                else updates['pos/cashDrawer'] = firebase.database.ServerValue.increment(-total);
-                updates['pos/ledgerEntries/' + ledgerKey] = {
-                    date: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),
-                    type: isUpi ? 'void_upi' : 'void_cash',
-                    amount: -Math.abs(total),
-                    reason: 'VOID: ' + where + ' — ' + reason.trim() + ' (' + by + ')',
-                    ts: firebase.database.ServerValue.TIMESTAMP,
-                    voidOf: key
-                };
                 await db.ref().update(updates);
-                // 4. notify (same push path as item-voids)
-                try {
-                    const pushBody = await ilaPushBody({ title: '🚫 Bill voided', body: where + ' · ₹' + Math.round(total) + ' · by ' + by + ' — ' + reason.trim(), tag: 'billvoid-' + now, url: '/admin.html' });
-                    if (pushBody) await fetch(ALERT_WORKER_URL, { method:'POST', headers:{'Content-Type':'text/plain'}, body: pushBody });
-                } catch(e){}
-                if (voidBillsCache[key]) { voidBillsCache[key].voided = true; voidBillsCache[key].voidReason = reason.trim(); voidBillsCache[key].voidBy = by; }
-                loadVoidBills();
             } catch(e){
-                delete window._voiding[key];   // nothing was written, so let them try again
                 ilaTell('Void failed', (e && e.message ? e.message : String(e)) + '\n\nNothing was changed — try again.');
+                return;
             }
+            // It is done, and nothing below here may say otherwise.
+            Object.assign(rec, { voided: true, voidedEverywhere: true, voidReason: reason, voidBy: by });
+            loadVoidBills();
+            if (inv && gstRegMonth) gstLoadRegister();       // it is on screen, and still says issued
+            // notify (same push path as item-voids)
+            if (!finishing) try {
+                const pushBody = await ilaPushBody({ title: '🚫 Bill voided', body: where + ' · ₹' + Math.round(total) + ' · by ' + by + ' — ' + reason, tag: 'billvoid-' + now, url: '/admin.html' });
+                if (pushBody) await fetch(ALERT_WORKER_URL, { method:'POST', headers:{'Content-Type':'text/plain'}, body: pushBody });
+            } catch(e){}
         };
 
         // ===== PAST-DAYS ARCHIVED VERIFICATION =====
@@ -2243,15 +2436,20 @@
                 const dayLabel = (day.closedAt ? new Date(day.closedAt) : null);
                 day.ledger.forEach(e => {
                     if (!e || e.type !== 'upi_income') return;
-                    const vs = e.verifyState || 'unverified';
-                    if (uvhMode === 'ignored' && vs !== 'ignored') return;
+                    // The archive says how the payment stood when the day closed, and is not
+                    // rewritten. Its bill may have been voided since: that is said here, on top,
+                    // and it is kept with the ignored ones, as it is in the live list.
+                    const rv = (e.payId && uvReview[e.payId]) || {};
+                    const vs = rv.void ? 'voided' : (e.verifyState || 'unverified');
+                    if (uvhMode === 'ignored' && vs !== 'ignored' && vs !== 'voided') return;
                     if (uvhMode === 'unverified' && vs !== 'unverified') return;
-                    rows.push({ amount: parseFloat(e.amount)||0, reason: e.reason||'', vs, note: e.verifyNote||null, by: e.verifyBy||null, closedAt: day.closedAt||0, date: e.date||'' });
+                    rows.push({ amount: parseFloat(e.amount)||0, reason: e.reason||'', vs, note: (rv.void && rv.note)||e.verifyNote||null, by: (rv.void && rv.by)||e.verifyBy||null, closedAt: day.closedAt||0, date: e.date||'' });
                 });
             }
             rows.sort((a,b)=> b.closedAt - a.closedAt);
             if (!rows.length){ box.innerHTML = "<p style=' font-size:0.9rem;'>None found in the archived days.</p>"; return; }
             const badge = vs => {
+                if (vs==='voided') return '<span style="color:#ff9e9e;">bill voided</span>';
                 if (vs==='ignored') return '<span style="color:#ff9e9e;">ignored</span>';
                 if (vs==='verified-admin') return '<span style="color:#7CFC9A;">✓ admin</span>';
                 if (vs==='verified-bank') return '<span style="color:#7CFC9A;">✓ bank</span>';

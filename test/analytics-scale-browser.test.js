@@ -89,6 +89,10 @@ const server = http.createServer((req, res) => {
 // open actually has — they arrive within a moment of each other — and it is the shape
 // coalescing is for: four arrivals, one picture.
 //
+// One timer hands them all out. They used to have one each, which is four ticks, and on a
+// machine slow enough to paint between two of them the page drew what had landed and then
+// drew the rest. That is the page doing what it should, and it was counted against it.
+//
 // Chart is stubbed rather than loaded. The real one comes off a CDN this suite blocks
 // (see the route below), and what is under test is the page's own layout and render
 // count, not a charting library's.
@@ -97,6 +101,7 @@ const stub = (hist) => `
   const noop=()=>{}; const chain=()=>new Proxy(function(){},{get:()=>chain(),apply:()=>chain()});
   const snap=v=>({val:()=>v,exists:()=>v!=null,forEach:()=>{},numChildren:()=>v?Object.keys(v).length:0,key:null});
   const HIST=${JSON.stringify(hist)};
+  const due=[]; const land=(fn)=>{ if(due.push(fn)===1) setTimeout(()=>due.splice(0).forEach(f=>{try{f()}catch(err){}}),40); };
   window.Chart=function(ctx,cfg){this.cfg=cfg;this.destroy=noop;this.update=noop;this.resize=noop;};
   window.Chart.defaults={font:{},plugins:{}}; window.Chart.register=noop;
   const mk=(q)=>({
@@ -105,7 +110,7 @@ const stub = (hist) => `
       let v=null;
       if(q==='orders/history') v=HIST;
       else if(q==='menu') v={Coffee:{Latte:{price:150,routing:'barista'}}};
-      setTimeout(()=>{try{cb(snap(v))}catch(err){}},40);   // same tick for every node
+      land(()=>cb(snap(v)));                              // same tick for every node
       return cb; },
     off:noop, child:()=>mk(q),
     once:()=>new Promise(r=>setTimeout(()=>r(snap(q.indexOf('users/')===0?{role:'admin',name:'A'}:null)),0)),
@@ -127,14 +132,19 @@ const stub = (hist) => `
 
 // Counts full renders without reaching into the page's scope: every render writes the
 // revenue KPI, so mutations of that node are renders. Installed before any script runs.
+//
+// It counts writes and not calls: the observer is handed everything one tick wrote in one
+// go, so four renders in a tick would have counted as one. And it watches from when the
+// browser has read past the node, because on a slow machine the "₹0" the page is served
+// with can still be on its way in, and that is not a render.
 const countRenders = `
 (() => {
   window.__renders = 0;
   const iv = setInterval(() => {
     const el = document.getElementById('k-rev');
-    if (!el) return;
+    if (!el || !el.nextElementSibling) return;
     clearInterval(iv);
-    new MutationObserver(() => { window.__renders++; })
+    new MutationObserver((writes) => { window.__renders += writes.length; })
       .observe(el, { childList: true, characterData: true, subtree: true });
   }, 5);
 })();`;

@@ -30,6 +30,10 @@
 //     write or never saw it. window.__cutTxn = { prefix, list: ['landed' | 'lost', …] }
 //     cuts the next transactions under `prefix` that way, one entry per attempt;
 //     'through' lets one pass. An array of those cuts in more than one place.
+//   - a query is answered with what it asked for: startAt, endAt and equalTo narrow by
+//     the key, or by the child it is ordered by. Analytics splits "All time" into the
+//     closed days and "from midnight", and handed the whole history for the second half
+//     it counts every closed day twice.
 //
 // `rules` is the one piece of database.rules.json these suites need: a function the
 // server asks before committing. It is handed the tree as it WOULD be and returns a
@@ -207,6 +211,12 @@ const CLIENT = `
   window.__local = local;
   window.__txnRuns = 0;
 
+  // Firebase's order between kinds: nothing, false, true, numbers, strings, the rest.
+  const rank = (x) => x === null || x === undefined ? 0 : x === false ? 1 : x === true ? 2
+    : typeof x === 'number' ? 3 : typeof x === 'string' ? 4 : 5;
+  const against = (x, y) => (rank(x) - rank(y)) || (x < y ? -1 : x > y ? 1 : 0);
+  const ranged = (q) => !!q && (q.startAt !== undefined || q.endAt !== undefined);
+  const narrowed = (q) => !!q && !!(q.limitToLast || q.limitToFirst || ranged(q));
   const ordered = (v, q) => {
     if (!v || typeof v !== 'object') return [];
     let keys = Object.keys(v);
@@ -214,6 +224,10 @@ const CLIENT = `
       const x = (v[a] && v[a][q.orderBy]) || 0, y = (v[b] && v[b][q.orderBy]) || 0;
       return x !== y ? (x < y ? -1 : 1) : (a < b ? -1 : a > b ? 1 : 0);
     }); else keys.sort();
+    if (ranged(q)) keys = keys.filter((k) => {
+      const x = q.orderBy ? (v[k] && typeof v[k] === 'object' ? v[k][q.orderBy] : null) : k;
+      return (q.startAt === undefined || against(x, q.startAt) >= 0) && (q.endAt === undefined || against(x, q.endAt) <= 0);
+    });
     if (q && q.limitToLast) keys = keys.slice(-q.limitToLast);
     if (q && q.limitToFirst) keys = keys.slice(0, q.limitToFirst);
     return keys;
@@ -221,7 +235,7 @@ const CLIENT = `
   const snapOf = (key, v, q) => {
     v = (v === undefined) ? null : v;
     const keys = ordered(v, q);
-    const shaped = (v && typeof v === 'object' && q && (q.limitToLast || q.limitToFirst))
+    const shaped = (v && typeof v === 'object' && narrowed(q))
       ? keys.reduce((o, k) => { o[k] = v[k]; return o; }, {}) : v;
     return {
       key: key,
@@ -285,7 +299,7 @@ const CLIENT = `
   // some of a list, that is the children it has kept.
   const heard = (p) => listeners.some(l => {
     if (!(l.path === '' || p === l.path || p.indexOf(l.path + '/') === 0)) return false;
-    if (!l.q.limitToLast && !l.q.limitToFirst) return true;
+    if (!narrowed(l.q)) return true;
     const child = parts(p)[parts(l.path).length];
     return !!child && ordered(getAt(local, l.path), l.q).indexOf(child) >= 0;
   });
@@ -343,7 +357,9 @@ const CLIENT = `
       orderByKey: () => mkRef(p, q), orderByValue: () => mkRef(p, q),
       limitToLast: (n) => mkRef(p, Object.assign({}, q, { limitToLast: n })),
       limitToFirst: (n) => mkRef(p, Object.assign({}, q, { limitToFirst: n })),
-      startAt: () => self, endAt: () => self, equalTo: () => self,
+      startAt: (x) => mkRef(p, Object.assign({}, q, { startAt: x })),
+      endAt: (x) => mkRef(p, Object.assign({}, q, { endAt: x })),
+      equalTo: (x) => mkRef(p, Object.assign({}, q, { startAt: x, endAt: x })),
       on: (e, cb) => {
         if (e !== 'value') return cb;
         const l = { path: p, q: q, cb: cb, sig: undefined };

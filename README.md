@@ -933,6 +933,29 @@ costs money:
   and still listed as owed, or a bill reading VOIDED with the till untouched and no
   button left to finish it. Each said "Nothing was changed — try again", and doing
   as it asked made the second copy.
+- **a voided bill is out of everywhere it was** — a void flagged the bill, took its total
+  off the till, and stopped. No figure in Analytics asked about the flag, and nor did the
+  day totals that "All time" is added up from. The UPI account it was paid into kept the
+  money in its month, so it met its cap early and the next customer was sent elsewhere.
+  The payment stayed among those waiting for the bank, was chased by a notification, and
+  could take the credit of a bill that stood. History, the cups, the closing's bill count
+  and the GST invoice carried on as if nothing had happened. And what did come off the
+  till came off one side of it: ₹240 by UPI and ₹180 in cash went back as ₹420 of whichever
+  was paid last, because that was the only method on the record.
+  Each payment goes on the bill as it was booked now (`payment.pays`: how much, which way,
+  which account, when), and the void takes back exactly those, out of everything, in the
+  same one write. The places are listed above `voidBill` in `admin.html`, and a new one
+  that counts bills belongs on that list. A bill from before payments were kept is asked
+  about if it was paid in more than one way, rather than guessed. One that was voided
+  before any of this has a **Finish** button, which does the rest and leaves the till alone.
+  A website order the café declines is kept beside the bills, marked, and Analytics counted
+  that too: an order, its items, and the customer's money if they had paid, which is owed
+  back to them. What is a sale is one question now, `isSale` in `analytics.html`, and every
+  loop over orders there asks it.
+  `void-bill-browser` puts the till, the owner's screen and Analytics on one database, voids
+  a bill of every kind, and looks for it in all of them. The rules suite runs the page's own
+  void in the emulator: a database refuses an update whole, so one path the owner may not
+  write is a café that cannot void.
 - **unpaid web orders** — a prepaid order that is not paid reaches someone. There
   are two ways one sits unpaid — nothing ever billed it, or it was billed and
   nothing came back — and the POS had an alert for each. Only the first fired: the

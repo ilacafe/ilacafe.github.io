@@ -96,7 +96,7 @@ function build() {
                  String(d.getDate()).padStart(2, '0');
       const o = history[id];
       const r = daily[dk] || (daily[dk] = { rev: 0, orders: 0, pay: {},
-                                            type: { 'Dine-in': 0, Takeaway: 0, Delivery: 0 },
+                                            type: { 'Dine-in': 0, Takeaway: 0, Delivery: 0, Voided: 0 },
                                             hour: new Array(24).fill(0), item: {} });
       const amt = Number(o.payment.total) || 0;
       r.rev += amt; r.orders++;
@@ -107,10 +107,10 @@ function build() {
       else r.type['Dine-in']++;
       r.hour[d.getHours()]++;
       // o is orders-an-item-appeared-in, which the item drill-down reads. A rollup
-      // without it is one the page treats as an older shape and REBUILDS — so a
-      // fixture missing it makes every payload run measure the rebuild rather than
-      // the steady state, and reports the whole order history being read on an open
-      // that should not touch it.
+      // without it, or without the count of voided bills above, is one the page treats
+      // as an older shape and REBUILDS — so a fixture missing either makes every payload
+      // run measure the rebuild rather than the steady state, and reports the whole
+      // order history being read on an open that should not touch it.
       const seen = {};
       for (const nm in o.items) {
         const base = String(nm).split(' (')[0];
